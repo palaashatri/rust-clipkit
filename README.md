@@ -4,7 +4,16 @@ A high-performance, native GUI media toolkit for downloads and FFmpeg transcodin
 
 ![ClipKit Hero](docs/screenshots/01-download-pane.png)
 
-## Screenshots & Interface Tour
+## Downloads
+
+**ClipKit v1.0** is distributed as native builds for Windows, macOS, and Linux.
+
+- Release page: <https://github.com/palaashatri/rust-clipkit/releases/tag/v1.0>
+- Full v1.0 docs + download links: [`docs/v1.0.md`](docs/v1.0.md)
+
+> Direct download links in `docs/v1.0.md` resolve once the `v1.0` tag is pushed and the **Release** workflow has published the GitHub Release.
+
+## Screenshots & interface tour
 
 | Download Workspace (Dark) | Advanced Download Options |
 |:---:|:---:|
@@ -29,69 +38,85 @@ A high-performance, native GUI media toolkit for downloads and FFmpeg transcodin
 - **Settings & live theme switching** — configure paths, theme (Dark / Ceramic Light), GPU acceleration, and engine versions.
 - **Apple HIG-aligned UI** — native macOS menubar with Cocoa activation, traffic-light inset spacing, and 3D sculpted coral icon identity.
 
-## Status
+## Release pipeline
 
-- **CI/CD:** Automated CI on push and PR with `fmt`, `clippy -D warnings`, test suites, and Linux builds.
-- **Security:** Engine updater validates SHA-256 sums against official release `SHA2-256SUMS` before marking binaries executable.
-- **Design & UI/UX:** Coordinated 3D brand identity with native macOS menubar, window icons, and Apple HIG-aligned themes.
+- **CI:** `fmt`, `clippy -D warnings`, workspace tests, and release build on push/PR (`.github/workflows/ci.yml`).
+- **Release:** tag `v1.0` (or any `v*` tag) triggers `.github/workflows/release.yml`, which verifies the workspace, builds Windows, macOS, and Linux artifacts, and publishes a GitHub Release (`.github/workflows/release.yml`).
+- **Security:** engine updater validates SHA-256 sums against official release `SHA2-256SUMS` before marking binaries executable.
 - **Reproducibility:** `Cargo.lock` committed with locked dependency resolution.
-
-## Roadmap
-
-In priority order — each is something a user would notice:
-
-1. **Downloadable releases & CI** for Windows, macOS, and Linux.
-2. [x] **Safe engine updates:** verify downloaded engine binaries against release SHA-256 sums before running them.
-3. [x] **Redesigned UI/UX:** tactile coral palette, native menubar, sculpted 3D application icons.
-4. **Pick a quality before downloading:** list the formats a URL offers (resolution, codec, size) and let the user choose, instead of typing a format string.
-5. **Playlists and channels:** expand a playlist into individual queue items with select/deselect.
-6. **A queue that survives restarts**, with retry for failed items.
-7. **Clipboard detection:** offer to queue a supported URL when one is copied.
 
 ## Prerequisites
 
 ### Build tools
+
 - [Rust stable toolchain](https://rustup.rs/) (edition 2021, 1.70+)
 - A C linker (MSVC on Windows, Xcode CLT on macOS, `gcc` on Linux)
 
+Linux system packages for building from source are listed in `.github/workflows/ci.yml` (`pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `wayland-protocols`, `libx11-dev`, `libxcb1-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libxcb-render0-dev`, `libvulkan-dev`, `libgles2-mesa-dev`, `libglib2.0-dev`, `libgtk-3-dev`).
+
 ### Runtime tools
+
 - **Download Engine** — ClipKit can download and manage it for you from the *Engine Management* tab in Settings. Alternatively install it manually and use "Use system engine".
 - **ffmpeg** — required for transcoding only. Install from [ffmpeg.org](https://ffmpeg.org/download.html) and make sure it is on your `PATH`, or point the app to its location in Settings.
 
 ## Building
 
-The quickest way to build and launch is with the provided scripts:
-
-```bat
-# Windows
-scripts\build.bat
-```
-
 ```bash
-# macOS / Linux
-chmod +x scripts/build.sh && ./scripts/build.sh
-```
-
-Or build manually:
-
-```bash
-# Debug build (fast to compile)
-cargo build
-
-# Release build (optimised, smaller binary)
-cargo build --release -p gui
+cargo build                 # debug build of the whole workspace
+cargo build --release -p gui  # release build of the app; binary is target/release/clipkit (or clipkit.exe on Windows)
 ```
 
 The compiled binary lives at `target/release/clipkit` (or `clipkit.exe` on Windows).
 
-> **Windows note:** If you are on a machine with an Application Control policy (e.g. corporate Windows), Cargo's
-> build scripts may be blocked when run from user-writable directories. The `build.bat` script handles this
-> automatically by using `C:\ProgramData\clipkit-build` as the output directory. To do the same manually:
-> ```powershell
-> $env:CARGO_TARGET_DIR = "C:\ProgramData\clipkit-build"
-> cargo build --release -p gui
-> # Binary: C:\ProgramData\clipkit-build\release\clipkit.exe
-> ```
+### Windows: Application Control policy
+
+On Windows machines with Application Control policies (e.g. corporate Windows), Cargo's build scripts may be blocked when run from user-writable directories. Build with `CARGO_TARGET_DIR` pointing to a protected location:
+
+```powershell
+$env:CARGO_TARGET_DIR = "C:\ProgramData\clipkit-build"
+cargo build --release -p gui
+# Binary: C:\ProgramData\clipkit-build\release\clipkit.exe
+```
+
+### Release bundles
+
+Run the script for your platform from the repository root:
+
+```bash
+# macOS (.app + .dmg)
+./scripts/bundle_macos.sh
+
+# Linux x86_64 (tar.gz + AppImage when appimagetool is available)
+bash ./scripts/bundle_linux.sh
+
+# Linux ARM64 (including native ARM64 builds)
+bash ./scripts/bundle_linux.sh aarch64-unknown-linux-gnu
+```
+
+```powershell
+# Windows (.exe in dist; release pipeline zips it)
+.\scripts\bundle_windows.bat
+```
+
+When cross-compiling, pass the Rust target triple as the first argument, for example
+`./scripts/bundle_macos.sh x86_64-apple-darwin`. On Linux ARM64, pass
+`aarch64-unknown-linux-gnu` even for a native build so the bundle filenames use
+the ARM64 labels. See the [Linux prerequisites](docs/v1.0.md#linux) for AppImage setup.
+
+The Windows script reads from the default Cargo `target` directory. If you set
+`CARGO_TARGET_DIR`, build and copy the executable from that directory instead.
+From the repository root in PowerShell:
+
+```powershell
+cargo build --release -p gui
+if ($LASTEXITCODE -ne 0) { throw "ClipKit build failed" }
+New-Item -ItemType Directory -Path dist -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\clipkit.exe') -Destination 'dist\ClipKit.exe'
+```
+
+If you add `--target` to the Cargo build command, include that target triple
+before `release` in the copy path. To zip the bundle as CI does, run
+`Compress-Archive -Path dist\ClipKit.exe -DestinationPath dist\ClipKit.zip -Force`.
 
 ## Running
 
@@ -101,14 +126,15 @@ cargo run --release -p gui
 
 Or run the binary directly after building.
 
-## First run
+## First run / user workflow
 
 1. Go to the **Settings** pane and select the **Engine Management** tab.
 2. Click **Check for versions** to load the release list.
 3. Click **Download & activate** on the desired release — ClipKit downloads the correct binary for your OS.
 4. Switch to the **Download** pane, paste a URL, and click **Download**.
-
-If ffmpeg is installed, it will be detected automatically on startup; otherwise a warning appears in the **Transcoder** pane and you can set the path in **Settings**.
+5. Optionally queue multiple downloads; progress, speed, and ETA update in real time.
+6. If ffmpeg is installed, it is detected automatically on startup; otherwise a warning appears in the **Transcoder** pane and you can set the path in **Settings**.
+7. Use the **Transcoder** pane to convert files with built-in presets and HDR-aware options.
 
 ## Project layout
 
