@@ -7,7 +7,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 APP_NAME="ClipKit"
 BIN_NAME="clipkit"
 BUNDLE_ID="com.palaashatri.clipkit"
-VERSION=$(grep "^version =" Cargo.toml | head -n1 | cut -d '"' -f2)
+VERSION=$(grep -m1 '^version =' crates/gui/Cargo.toml | cut -d '"' -f2)
 
 # 1. Build release binary
 TARGET="${1:-}"
@@ -19,6 +19,17 @@ else
     echo "[INFO] Building release binary..."
     cargo build --release -p gui
     BIN_PATH="target/release/${BIN_NAME}"
+fi
+
+# Architecture label for output artifact names
+ARCH="$(uname -m)"
+if [ -n "$TARGET" ]; then
+    case "$TARGET" in
+        aarch64-apple-darwin) ARCH="arm64" ;;
+        x86_64-apple-darwin)  ARCH="x64" ;;
+    esac
+else
+    if [ "$ARCH" = "arm64" ]; then ARCH="arm64"; else ARCH="x64"; fi
 fi
 
 # 2. Create folder structure
@@ -77,3 +88,17 @@ fi
 touch "${APP_NAME}.app"
 /usr/bin/python3 -c "import os; from Foundation import NSWorkspace; workspace = NSWorkspace.sharedWorkspace(); workspace.setIcon_forFile_options_(None, os.path.abspath('${APP_NAME}.app'), 0)" 2>/dev/null || true
 echo "[TIP] You can now move ${APP_NAME}.app to your Applications folder."
+
+# 7. Create dmg
+DMG_NAME="${APP_NAME}-macos-${ARCH}.dmg"
+DMG_STAGING="dist/${APP_NAME}-dmg"
+echo "[INFO] Creating ${DMG_NAME}..."
+mkdir -p dist
+rm -rf "$DMG_STAGING"
+mkdir -p "$DMG_STAGING"
+cp -R "${APP_NAME}.app" "$DMG_STAGING/"
+ln -s /Applications "$DMG_STAGING/Applications"
+rm -f "dist/${DMG_NAME}"
+hdiutil create -volname "${APP_NAME}" -srcfolder "$DMG_STAGING" -ov -format UDZO "dist/${DMG_NAME}"
+rm -rf "$DMG_STAGING"
+echo "[OK] dmg created at dist/${DMG_NAME}"

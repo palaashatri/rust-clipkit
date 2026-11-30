@@ -6,7 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 APP_NAME="ClipKit"
 BIN_NAME="clipkit"
-VERSION=$(grep "^version =" Cargo.toml | head -n1 | cut -d '"' -f2)
+VERSION=$(grep -m1 '^version =' crates/gui/Cargo.toml | cut -d '"' -f2)
 
 # 1. Build release binary
 TARGET="${1:-}"
