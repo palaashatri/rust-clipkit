@@ -80,18 +80,43 @@ cargo build --release -p gui
 
 ### Release bundles
 
-Use the release scripts (also used by CI):
+Run the script for your platform from the repository root:
 
 ```bash
 # macOS (.app + .dmg)
-./scripts/bundle_macos.sh [target]
+./scripts/bundle_macos.sh
 
-# Linux (tar.gz + AppImage)
-./scripts/bundle_linux.sh [target]
+# Linux x86_64 (tar.gz + AppImage when appimagetool is available)
+bash ./scripts/bundle_linux.sh
 
-# Windows (.exe in dist; release pipeline zips it)
-scripts\bundle_windows.bat [target]
+# Linux ARM64 (including native ARM64 builds)
+bash ./scripts/bundle_linux.sh aarch64-unknown-linux-gnu
 ```
+
+```powershell
+# Windows (.exe in dist; release pipeline zips it)
+.\scripts\bundle_windows.bat
+```
+
+When cross-compiling, pass the Rust target triple as the first argument, for example
+`./scripts/bundle_macos.sh x86_64-apple-darwin`. On Linux ARM64, pass
+`aarch64-unknown-linux-gnu` even for a native build so the bundle filenames use
+the ARM64 labels. See the [Linux prerequisites](docs/v1.0.md#linux) for AppImage setup.
+
+The Windows script reads from the default Cargo `target` directory. If you set
+`CARGO_TARGET_DIR`, build and copy the executable from that directory instead.
+From the repository root in PowerShell:
+
+```powershell
+cargo build --release -p gui
+if ($LASTEXITCODE -ne 0) { throw "ClipKit build failed" }
+New-Item -ItemType Directory -Path dist -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\clipkit.exe') -Destination 'dist\ClipKit.exe'
+```
+
+If you add `--target` to the Cargo build command, include that target triple
+before `release` in the copy path. To zip the bundle as CI does, run
+`Compress-Archive -Path dist\ClipKit.exe -DestinationPath dist\ClipKit.zip -Force`.
 
 ## Running
 
