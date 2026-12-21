@@ -1,6 +1,6 @@
 # ClipKit
 
-A high-performance, native GUI media toolkit for downloads and FFmpeg transcoding - built in Rust with [Iced](https://github.com/iced-rs/iced) 0.12 and Tokio, aligned with Apple Human Interface Guidelines.
+A high-performance, native GUI media toolkit for downloads and FFmpeg transcoding - built in Rust with [Slint](https://slint.dev) 1.17 (native widget style) and Tokio, aligned with Apple Human Interface Guidelines.
 
 ![Download workspace](docs/screenshots/01-download-pane.png)
 

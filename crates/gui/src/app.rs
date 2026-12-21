@@ -1,712 +1,1353 @@
-use crate::panes::{
-    download::{DownloadPane, DownloadPaneMessage},
-    manager::ManagerPaneMessage,
-    settings::{SettingsPane, SettingsPaneMessage},
-    transcoder::{TranscoderPane, TranscoderPaneMessage},
-};
-use crate::theme;
-use iced::{
-    widget::{
-        button, column, container, horizontal_rule, image, row, svg, text, vertical_rule, Space,
-    },
-    Alignment, Application, Command, Element, Length, Subscription, Theme,
-};
-use std::any::TypeId;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::fmt::Display;
+use std::future::Future;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast;
-use ytdlp_core::{AppConfig, AppEvent, AppUpdateInfo, ThemeChoice};
+use tokio::task::AbortHandle;
+use transcoder::{auto_download_supported, FfmpegManager, TranscodeManager, TranscodeRequest};
+use uuid::Uuid;
+use yt_dlp_backend::{DownloadManager, DownloadRequest, VersionManager};
+use ytdlp_core::{
+    AppConfig, AppEvent, AppUpdateInfo, AudioCodec, AudioFormat, ContainerFormat, ContentType,
+    DownloadJob, DownloadPreset, DownloadStatus, EncodingPreset, HdrPolicy, Resolution,
+    ThemeChoice, TranscodeJob, TranscodePreset, TranscodeStatus, VideoCodec, VideoContainer,
+    VideoQuality, YtDlpVersion,
+};
 
-// ── Navigation ────────────────────────────────────────────────────────────────
+slint::include_modules!();
+use slint::winit_030::WinitWindowAccessor;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Pane {
-    Download,
-    Transcoder,
-    Settings,
+const MAX_JOBS: usize = 200;
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
-// ── Top-level message ─────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone)]
-pub enum Message {
-    PaneSelected(Pane),
-    Download(DownloadPaneMessage),
-    Transcoder(TranscoderPaneMessage),
-    Settings(SettingsPaneMessage),
-    AppEvent(AppEvent),
-    #[allow(dead_code)]
-    MenuEvent(String),
-    FfmpegDetected(Option<PathBuf>),
-    AppUpdateChecked(Option<AppUpdateInfo>),
-    OpenReleaseUrl(String),
+/// Runs `f` against the UI-thread app state. Skipped if the state is already borrowed.
+fn with_app(f: impl FnOnce(&mut App, &MainWindow)) {
+    APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(app) = guard.as_mut() {
+                if let Some(ui) = app.ui.upgrade() {
+                    f(app, &ui);
+                }
+            }
+        }
+    });
 }
 
-// ── App state ─────────────────────────────────────────────────────────────────
+/// Runs a future on tokio, then applies its result on the UI thread.
+fn spawn_ui<T: Send + 'static>(
+    fut: impl Future<Output = T> + Send + 'static,
+    apply: fn(&mut App, &MainWindow, T),
+) {
+    tokio::spawn(async move {
+        let v = fut.await;
+        let _ = slint::invoke_from_event_loop(move || with_app(|a, u| apply(a, u, v)));
+    });
+}
+
+fn pick<T: Clone>(v: Vec<T>, i: i32) -> T {
+    v[(i.max(0) as usize).min(v.len() - 1)].clone()
+}
+
+fn index_of<T: PartialEq>(v: &[T], x: &T) -> i32 {
+    v.iter().position(|y| y == x).unwrap_or(0) as i32
+}
+
+fn names<T: Display>(v: &[T]) -> ModelRc<SharedString> {
+    let items: Vec<SharedString> = v.iter().map(|x| x.to_string().into()).collect();
+    ModelRc::new(VecModel::from(items))
+}
+
+fn count_label(active: usize, total: usize) -> SharedString {
+    if active > 0 {
+        format!("{active} active").into()
+    } else {
+        format!("{total} items").into()
+    }
+}
+
+fn dir_of(p: &Option<PathBuf>) -> SharedString {
+    p.as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+        .into()
+}
 
 pub struct App {
-    active_pane: Pane,
+    ui: slint::Weak<MainWindow>,
     config: AppConfig,
-    event_tx: Arc<broadcast::Sender<AppEvent>>,
-    download_pane: DownloadPane,
-    transcoder_pane: TranscoderPane,
-    settings_pane: SettingsPane,
+
+    // downloads
+    dl_manager: Arc<DownloadManager>,
+    dl_jobs: Vec<DownloadJob>,
+    dl_model: Rc<VecModel<Job>>,
+
+    // transcoder
+    tc_manager: Arc<TranscodeManager>,
+    tc_jobs: Vec<TranscodeJob>,
+    tc_model: Rc<VecModel<Job>>,
+    presets: Vec<TranscodePreset>,
+    preset: TranscodePreset,
+    tc_input: Option<PathBuf>,
+    tc_output_dir: Option<PathBuf>,
+    ffmpeg_available: bool,
+
+    // yt-dlp manager
+    version_manager: Arc<VersionManager>,
+    versions: Vec<YtDlpVersion>,
+    release_model: Rc<VecModel<Release>>,
+    loading_ytdlp: bool,
+    active_version: Option<String>,
+    active_path: Option<PathBuf>,
+    system_path: Option<PathBuf>,
+    downloading_version: Option<String>,
+    ytdlp_progress: f32,
+    ytdlp_error: Option<String>,
+    detected_ytdlp_version: Option<String>,
+    ytdlp_abort: Option<AbortHandle>,
+
+    // ffmpeg manager
+    ffmpeg_manager: Arc<FfmpegManager>,
+    ffmpeg_path: Option<PathBuf>,
+    detected_ffmpeg_version: Option<String>,
+    downloading_ffmpeg: bool,
+    ffmpeg_progress: f32,
+    ffmpeg_error: Option<String>,
+    ffmpeg_abort: Option<AbortHandle>,
+
     update_available: Option<AppUpdateInfo>,
-    #[cfg(target_os = "macos")]
-    _menu: Option<muda::Menu>,
 }
 
-impl Application for App {
-    type Executor = iced::executor::Default;
-    type Message = Message;
-    type Theme = Theme;
-    type Flags = ();
-
-    fn new(_flags: ()) -> (Self, Command<Message>) {
-        let mut config = AppConfig::load().unwrap_or_default();
-
-        let (event_tx, _) = broadcast::channel::<AppEvent>(512);
-        let event_tx = Arc::new(event_tx);
-
-        let mut download_pane = DownloadPane::new(&config, Arc::clone(&event_tx));
-        let mut transcoder_pane = TranscoderPane::new(&config, Arc::clone(&event_tx));
-        let mut settings_pane = SettingsPane::new(&config, Arc::clone(&event_tx));
-
-        let ffmpeg_custom = config.ffmpeg_path.clone();
-        let detect_cmd = Command::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    transcoder::detect_ffmpeg(ffmpeg_custom.as_deref())
-                })
-                .await
-                .ok()
-                .flatten()
-            },
-            Message::FfmpegDetected,
-        );
-
-        let update_cmd = Command::perform(
-            yt_dlp_backend::check_for_app_update(),
-            Message::AppUpdateChecked,
-        );
-
-        #[cfg(target_os = "macos")]
-        let menu = init_macos_menu();
-
-        let initial_pane = match std::env::var("CLIPKIT_PANE").as_deref() {
-            Ok("transcoder") => Pane::Transcoder,
-            Ok("settings") => Pane::Settings,
-            _ => Pane::Download,
-        };
-
-        if std::env::var("CLIPKIT_ADVANCED").is_ok() {
-            download_pane.set_advanced_open(true);
-            transcoder_pane.set_advanced_open(true);
+pub fn run() -> Result<(), slint::PlatformError> {
+    let mut config = AppConfig::load().unwrap_or_default();
+    if let Ok(t) = std::env::var("CLIPKIT_THEME") {
+        match t.as_str() {
+            "light" => config.theme = ThemeChoice::Light,
+            "dark" => config.theme = ThemeChoice::Dark,
+            _ => {}
         }
+    }
 
-        if let Ok(tab) = std::env::var("CLIPKIT_SETTINGS_TAB") {
-            match tab.as_str() {
-                "engine" => {
-                    settings_pane.set_active_tab(crate::panes::settings::SettingsTab::Engine)
+    let (event_tx, _) = broadcast::channel::<AppEvent>(512);
+    let event_tx = Arc::new(event_tx);
+    let ui = MainWindow::new()?;
+    ui.set_custom_chrome(!cfg!(target_os = "macos"));
+
+    let presets = TranscodePreset::builtin_presets();
+    let app = App {
+        ui: ui.as_weak(),
+        dl_manager: Arc::new(DownloadManager::new(
+            config.active_ytdlp_path(),
+            Arc::clone(&event_tx),
+            config.max_concurrent_downloads,
+        )),
+        dl_jobs: Vec::new(),
+        dl_model: Rc::new(VecModel::default()),
+        tc_manager: Arc::new(TranscodeManager::new(
+            config.ffmpeg_path.clone(),
+            Arc::clone(&event_tx),
+            config.max_concurrent_transcodes,
+        )),
+        tc_jobs: Vec::new(),
+        tc_model: Rc::new(VecModel::default()),
+        preset: presets[0].clone(),
+        presets,
+        tc_input: None,
+        tc_output_dir: None,
+        ffmpeg_available: false,
+        version_manager: Arc::new(VersionManager::new(
+            config.ytdlp_bin_dir.clone(),
+            Arc::clone(&event_tx),
+        )),
+        versions: Vec::new(),
+        release_model: Rc::new(VecModel::default()),
+        loading_ytdlp: false,
+        active_version: config.active_ytdlp_version.clone(),
+        active_path: config.active_ytdlp_path(),
+        system_path: VersionManager::detect_system_ytdlp(),
+        downloading_version: None,
+        ytdlp_progress: 0.0,
+        ytdlp_error: None,
+        detected_ytdlp_version: None,
+        ytdlp_abort: None,
+        ffmpeg_manager: Arc::new(FfmpegManager::new(
+            config.ffmpeg_bin_dir.clone(),
+            Arc::clone(&event_tx),
+        )),
+        ffmpeg_path: config.ffmpeg_path.clone(),
+        detected_ffmpeg_version: None,
+        downloading_ffmpeg: false,
+        ffmpeg_progress: 0.0,
+        ffmpeg_error: None,
+        ffmpeg_abort: None,
+        update_available: None,
+        config,
+    };
+    app.init_ui(&ui);
+    wire_callbacks(&ui);
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+
+    // Engine/transcoder events: tokio broadcast -> UI thread.
+    let mut rx = event_tx.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(|a, u| a.handle_event(&ev, u))
+                    });
                 }
-                "about" => settings_pane.set_active_tab(crate::panes::settings::SettingsTab::About),
-                "general" => {
-                    settings_pane.set_active_tab(crate::panes::settings::SettingsTab::General)
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    eprintln!("Event subscription lagged by {n} events");
                 }
-                _ => {}
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
+    });
 
-        if let Ok(theme_env) = std::env::var("CLIPKIT_THEME") {
-            if theme_env == "light" {
-                config.theme = ytdlp_core::ThemeChoice::Light;
-            } else if theme_env == "dark" {
-                config.theme = ytdlp_core::ThemeChoice::Dark;
-            }
+    with_app(|app, _| app.startup_tasks());
+    ui.run()
+}
+
+fn wire_callbacks(ui: &MainWindow) {
+    ui.on_quit(|| {
+        let _ = slint::quit_event_loop();
+    });
+    let weak = ui.as_weak();
+    ui.on_win_minimize(move || {
+        if let Some(u) = weak.upgrade() {
+            u.window().set_minimized(true);
         }
-
-        let app = Self {
-            active_pane: initial_pane,
-            config,
-            event_tx,
-            download_pane,
-            transcoder_pane,
-            settings_pane,
-            update_available: None,
-            #[cfg(target_os = "macos")]
-            _menu: Some(menu),
-        };
-
-        (app, Command::batch([detect_cmd, update_cmd]))
-    }
-
-    fn title(&self) -> String {
-        "ClipKit".to_string()
-    }
-
-    fn theme(&self) -> Theme {
-        match self.config.theme {
-            ThemeChoice::Dark => Theme::Dark,
-            ThemeChoice::Light => Theme::Light,
-            ThemeChoice::System => match dark_light::detect() {
-                dark_light::Mode::Light => Theme::Light,
-                _ => Theme::Dark,
-            },
+    });
+    let weak = ui.as_weak();
+    ui.on_win_maximize(move || {
+        if let Some(u) = weak.upgrade() {
+            let w = u.window();
+            w.set_maximized(!w.is_maximized());
         }
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        let event_tx = Arc::clone(&self.event_tx);
-        let app_events =
-            iced::subscription::channel(TypeId::of::<AppEvent>(), 512, move |mut output| {
-                let event_tx = Arc::clone(&event_tx);
-                async move {
-                    let mut rx = event_tx.subscribe();
-                    loop {
-                        match rx.recv().await {
-                            Ok(event) => {
-                                use iced::futures::SinkExt;
-                                let _ = output.send(Message::AppEvent(event)).await;
-                            }
-                            Err(broadcast::error::RecvError::Lagged(n)) => {
-                                eprintln!("Event subscription lagged by {n} events");
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                std::future::pending::<()>().await;
-                            }
-                        }
-                    }
-                }
+    });
+    let weak = ui.as_weak();
+    ui.on_win_drag(move || {
+        if let Some(u) = weak.upgrade() {
+            u.window().with_winit_window(|w| {
+                let _ = w.drag_window();
             });
-
-        #[cfg(target_os = "macos")]
-        let menu_events = iced::subscription::channel(
-            TypeId::of::<muda::MenuEvent>(),
-            100,
-            |mut output| async move {
-                let receiver = muda::MenuEvent::receiver();
-                loop {
-                    while let Ok(event) = receiver.try_recv() {
-                        use iced::futures::SinkExt;
-                        let _ = output.send(Message::MenuEvent(event.id.0.clone())).await;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                }
-            },
-        );
-
-        #[cfg(target_os = "macos")]
-        return Subscription::batch([app_events, menu_events]);
-
-        #[cfg(not(target_os = "macos"))]
-        return app_events;
-    }
-
-    fn update(&mut self, message: Message) -> Command<Message> {
-        match message {
-            Message::PaneSelected(pane) => {
-                self.active_pane = pane;
-                Command::none()
-            }
-
-            Message::AppUpdateChecked(info) => {
-                self.update_available = info;
-                Command::none()
-            }
-
-            Message::OpenReleaseUrl(url) => {
-                let _ = open::that(&url);
-                Command::none()
-            }
-
-            Message::FfmpegDetected(path) => {
-                match path {
-                    Some(p) => {
-                        self.transcoder_pane.set_ffmpeg_detected(Some(p.clone()));
-                        self.settings_pane.set_ffmpeg_detected(Some(p.clone()));
-                        if self.config.ffmpeg_path.is_none() {
-                            self.config.ffmpeg_path = Some(p.clone());
-                        }
-                        Command::perform(
-                            async move {
-                                tokio::task::spawn_blocking(move || {
-                                    transcoder::detect_ffmpeg_version(&p)
-                                })
-                                .await
-                                .ok()
-                                .flatten()
-                            },
-                            |v| {
-                                Message::Settings(SettingsPaneMessage::Manager(
-                                    ManagerPaneMessage::FfmpegVersionDetected(v),
-                                ))
-                            },
-                        )
-                    }
-                    None => {
-                        // Check if we have a previously downloaded managed binary
-                        let managed = self.settings_pane.managed_ffmpeg_path();
-                        if let Some(p) = managed {
-                            self.transcoder_pane.set_ffmpeg_detected(Some(p.clone()));
-                            self.settings_pane.set_ffmpeg_detected(Some(p.clone()));
-                            self.config.ffmpeg_path = Some(p.clone());
-                            Command::perform(
-                                async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        transcoder::detect_ffmpeg_version(&p)
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                },
-                                |v| {
-                                    Message::Settings(SettingsPaneMessage::Manager(
-                                        ManagerPaneMessage::FfmpegVersionDetected(v),
-                                    ))
-                                },
-                            )
-                        } else {
-                            // Auto-download ffmpeg in background
-                            Command::perform(async {}, |_| {
-                                Message::Settings(SettingsPaneMessage::Manager(
-                                    ManagerPaneMessage::AutoDownloadFfmpeg,
-                                ))
-                            })
-                        }
-                    }
-                }
-            }
-
-            Message::Download(msg) => self.download_pane.update(msg).map(Message::Download),
-
-            Message::Transcoder(msg) => self.transcoder_pane.update(msg).map(Message::Transcoder),
-
-            Message::Settings(msg) => {
-                let (cmd, new_config) = self.settings_pane.update(msg, &mut self.config);
-                if let Some(cfg) = new_config {
-                    self.config = cfg.clone();
-                    self.download_pane.set_ytdlp_path(cfg.active_ytdlp_path());
-                    self.transcoder_pane
-                        .set_ffmpeg_path(cfg.ffmpeg_path.clone());
-                    let _ = self.config.save();
-                }
-                cmd.map(Message::Settings)
-            }
-
-            Message::MenuEvent(id) => match id.as_str() {
-                "menu-item-about" => {
-                    self.active_pane = Pane::Settings;
-                    let _ = self.settings_pane.update(
-                        SettingsPaneMessage::TabSelected(
-                            crate::panes::settings::SettingsTab::About,
-                        ),
-                        &mut self.config,
-                    );
-                    Command::none()
-                }
-                "menu-pane-download" | "menu-nav-download" => {
-                    self.active_pane = Pane::Download;
-                    Command::none()
-                }
-                "menu-pane-transcode" => {
-                    self.active_pane = Pane::Transcoder;
-                    Command::none()
-                }
-                "menu-pane-settings" => {
-                    self.active_pane = Pane::Settings;
-                    Command::none()
-                }
-                "menu-help-repo" => {
-                    let _ = open::that("https://github.com/palaashatri/rust-clipkit");
-                    Command::none()
-                }
-                "menu-help-issues" => {
-                    let _ = open::that("https://github.com/palaashatri/rust-clipkit/issues");
-                    Command::none()
-                }
-                "menu-help-check-updates" => Command::perform(
-                    yt_dlp_backend::check_for_app_update(),
-                    Message::AppUpdateChecked,
-                ),
-                _ => Command::none(),
-            },
-
-            Message::AppEvent(ref event) => {
-                // Handle app-level events before routing to panes
-                match event {
-                    AppEvent::YtDlpBinaryDownloaded { version, path } => {
-                        self.config.active_ytdlp_version = Some(version.clone());
-                        self.config.use_system_ytdlp = false;
-                        self.download_pane.set_ytdlp_path(Some(path.clone()));
-                        let _ = self.config.save();
-                    }
-                    AppEvent::FfmpegDownloaded { path, version } => {
-                        self.config.ffmpeg_path = Some(path.clone());
-                        self.config.managed_ffmpeg_version = Some(version.clone());
-                        self.transcoder_pane.set_ffmpeg_detected(Some(path.clone()));
-                        let _ = self.config.save();
-                    }
-                    _ => {}
-                }
-
-                Command::batch([
-                    self.download_pane
-                        .handle_event(event)
-                        .map(Message::Download),
-                    self.settings_pane
-                        .handle_event(event)
-                        .map(Message::Settings),
-                    self.transcoder_pane
-                        .handle_event(event)
-                        .map(Message::Transcoder),
-                ])
-            }
         }
-    }
+    });
+    ui.on_open_url(|u| {
+        let _ = open::that(u.as_str());
+    });
+    ui.on_open_update(|| {
+        with_app(|a, _| {
+            if let Some(i) = &a.update_available {
+                let _ = open::that(&i.release_url);
+            }
+        })
+    });
+    ui.on_check_updates(|| spawn_ui(yt_dlp_backend::check_for_app_update(), App::set_update));
 
-    fn view(&self) -> Element<'_, Message> {
-        const SIDEBAR_WIDTH: u16 = 264;
+    // download
+    ui.on_dl_start(|| with_app(|a, u| a.start_download(u)));
+    ui.on_dl_pick_dir(|| {
+        let current = with_app_get(|u| u.get_dl_dir().to_string());
+        let picked = rfd::FileDialog::new()
+            .set_title("Choose download folder")
+            .set_directory(&current)
+            .pick_folder();
+        if let Some(p) = picked {
+            with_app(|_, u| u.set_dl_dir(p.display().to_string().into()));
+        }
+    });
+    ui.on_dl_cancel(|i| {
+        with_app(|a, _| {
+            if let Some(j) = a.dl_job_at(i) {
+                a.dl_manager.cancel_download(j.id);
+            }
+        })
+    });
+    ui.on_dl_open_file(|i| {
+        with_app(|a, _| {
+            if let Some(p) = a.dl_job_at(i).and_then(|j| j.output_path.clone()) {
+                let _ = open::that(p);
+            }
+        })
+    });
+    ui.on_dl_open_folder(|i| {
+        with_app(|a, u| {
+            if let Some(j) = a.dl_job_at(i) {
+                let dir = j
+                    .output_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from(u.get_dl_dir().as_str()));
+                let _ = open::that(dir);
+            }
+        })
+    });
 
-        let is_dark = matches!(self.theme(), Theme::Dark);
+    // transcoder
+    ui.on_tc_pick_input(|| {
+        let current = APP.with(|c| {
+            c.try_borrow().ok().and_then(|a| {
+                a.as_ref().and_then(|a| {
+                    a.tc_input
+                        .as_ref()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                })
+            })
+        });
+        let mut dlg = rfd::FileDialog::new().set_title("Select video or audio file");
+        if let Some(d) = current {
+            dlg = dlg.set_directory(d);
+        }
+        let picked = dlg
+            .add_filter(
+                "Video/Audio",
+                &[
+                    "mp4", "mkv", "webm", "mov", "avi", "mp3", "flac", "aac", "ogg",
+                ],
+            )
+            .pick_file();
+        if let Some(p) = picked {
+            with_app(|a, u| {
+                a.tc_input = Some(p);
+                a.refresh_tc(u);
+            });
+        }
+    });
+    ui.on_tc_pick_dir(|| {
+        let current = APP.with(|c| {
+            c.try_borrow().ok().and_then(|a| {
+                a.as_ref().and_then(|a| {
+                    a.tc_output_dir.clone().or_else(|| {
+                        a.tc_input
+                            .as_ref()
+                            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    })
+                })
+            })
+        });
+        let mut dlg = rfd::FileDialog::new().set_title("Choose output folder");
+        if let Some(d) = current {
+            dlg = dlg.set_directory(d);
+        }
+        if let Some(p) = dlg.pick_folder() {
+            with_app(|a, u| {
+                a.tc_output_dir = Some(p);
+                a.refresh_tc(u);
+            });
+        }
+    });
+    ui.on_tc_start(|| with_app(|a, u| a.start_transcode(u)));
+    ui.on_tc_cancel(|i| {
+        with_app(|a, _| {
+            if let Some(j) = a.tc_job_at(i) {
+                a.tc_manager.cancel_transcode(j.id);
+            }
+        })
+    });
+    ui.on_tc_open_file(|i| {
+        with_app(|a, _| {
+            if let Some(j) = a.tc_job_at(i) {
+                let _ = open::that(&j.output);
+            }
+        })
+    });
+    ui.on_tc_preset_changed(|i| {
+        with_app(|a, u| {
+            if i > 0 {
+                a.preset = a.presets[(i as usize - 1).min(a.presets.len() - 1)].clone();
+            }
+            a.refresh_tc(u);
+        })
+    });
+    ui.on_tc_container_changed(|i| {
+        with_app(|a, u| {
+            a.preset.container = pick(ContainerFormat::all_variants(), i);
+            a.customize(u);
+        })
+    });
+    ui.on_tc_vcodec_changed(|i| {
+        with_app(|a, u| {
+            let v = pick(VideoCodec::all_variants(), i);
+            if matches!(v, VideoCodec::Copy) {
+                a.preset.resolution = Resolution::Source;
+                a.preset.hdr_policy = HdrPolicy::Preserve;
+            }
+            a.preset.video_codec = v;
+            a.customize(u);
+        })
+    });
+    ui.on_tc_acodec_changed(|i| {
+        with_app(|a, u| {
+            a.preset.audio_codec = pick(AudioCodec::all_variants(), i);
+            a.customize(u);
+        })
+    });
+    ui.on_tc_resolution_changed(|i| {
+        with_app(|a, u| {
+            let r = pick(Resolution::all_variants(), i);
+            if !matches!(r, Resolution::Source) && matches!(a.preset.video_codec, VideoCodec::Copy)
+            {
+                a.preset.video_codec = VideoCodec::H264;
+            }
+            a.preset.resolution = r;
+            a.customize(u);
+        })
+    });
+    ui.on_tc_speed_changed(|i| {
+        with_app(|a, u| {
+            a.preset.speed = pick(EncodingPreset::all_variants(), i);
+            a.customize(u);
+        })
+    });
+    ui.on_tc_crf_changed(|v| {
+        with_app(|a, u| {
+            a.preset.crf = v.max(0) as u32;
+            a.customize(u);
+        })
+    });
+    ui.on_tc_hdr_changed(|b| {
+        with_app(|a, u| {
+            let policy = if b {
+                HdrPolicy::Preserve
+            } else {
+                HdrPolicy::ToneMapToSdr
+            };
+            if matches!(policy, HdrPolicy::ToneMapToSdr)
+                && matches!(a.preset.video_codec, VideoCodec::Copy)
+            {
+                a.preset.video_codec = VideoCodec::H264;
+            }
+            a.preset.hdr_policy = policy;
+            a.customize(u);
+        })
+    });
 
-        let sidebar = container(self.sidebar_nav())
-            .style(theme::sidebar)
-            .width(SIDEBAR_WIDTH)
-            .height(Length::Fill);
+    // manager
+    ui.on_yt_fetch(|| {
+        with_app(|a, u| {
+            a.loading_ytdlp = true;
+            a.ytdlp_error = None;
+            let vm = Arc::clone(&a.version_manager);
+            // Results arrive as AppEvent::YtDlpVersionsFetched.
+            tokio::spawn(async move { vm.fetch_releases().await });
+            a.refresh_manager(u);
+        })
+    });
+    ui.on_yt_download(|i| {
+        with_app(|a, u| {
+            let Some(version) = a.versions.get(i as usize).cloned() else {
+                return;
+            };
+            if let Some(h) = a.ytdlp_abort.take() {
+                h.abort();
+            }
+            a.downloading_version = Some(version.tag_name.clone());
+            a.ytdlp_progress = 0.0;
+            let vm = Arc::clone(&a.version_manager);
+            a.ytdlp_abort = Some(
+                tokio::spawn(async move { vm.download_version(version).await }).abort_handle(),
+            );
+            a.refresh_manager(u);
+        })
+    });
+    ui.on_yt_activate(|i| {
+        with_app(|a, u| {
+            let Some(version) = a.versions.get(i as usize).cloned() else {
+                return;
+            };
+            let path = a.version_manager.version_path(&version.tag_name);
+            a.active_version = Some(version.tag_name.clone());
+            a.active_path = Some(path.clone());
+            a.config.active_ytdlp_version = Some(version.tag_name);
+            a.config.use_system_ytdlp = false;
+            a.apply_config();
+            a.detect_ytdlp(path);
+            a.refresh_manager(u);
+        })
+    });
+    ui.on_yt_cancel(|| {
+        with_app(|a, u| {
+            if let Some(h) = a.ytdlp_abort.take() {
+                h.abort();
+            }
+            a.downloading_version = None;
+            a.ytdlp_progress = 0.0;
+            a.refresh_manager(u);
+        })
+    });
+    ui.on_yt_use_system(|| {
+        with_app(|a, u| {
+            if let Some(path) = a.system_path.clone() {
+                a.active_path = Some(path.clone());
+                a.active_version = Some("system".to_string());
+                a.config.use_system_ytdlp = true;
+                a.config.system_ytdlp_path = Some(path);
+                a.apply_config();
+                a.refresh_manager(u);
+            }
+        })
+    });
+    ui.on_yt_open_dir(|| {
+        with_app(|a, _| {
+            let _ = open::that(&a.config.ytdlp_bin_dir);
+        })
+    });
+    ui.on_ff_download(|| with_app(|a, u| a.download_ffmpeg(u)));
+    ui.on_ff_cancel(|| {
+        with_app(|a, u| {
+            if let Some(h) = a.ffmpeg_abort.take() {
+                h.abort();
+            }
+            a.downloading_ffmpeg = false;
+            a.ffmpeg_progress = 0.0;
+            a.refresh_manager(u);
+        })
+    });
+    ui.on_ff_open_dir(|| {
+        with_app(|a, _| {
+            let _ = open::that(&a.config.ffmpeg_bin_dir);
+        })
+    });
 
-        let content_pane: Element<Message> = match self.active_pane {
-            Pane::Download => self.download_pane.view(is_dark).map(Message::Download),
-            Pane::Transcoder => self.transcoder_pane.view(is_dark).map(Message::Transcoder),
-            Pane::Settings => self.settings_pane.view(is_dark).map(Message::Settings),
-        };
+    // settings
+    ui.on_set_theme_changed(|i| {
+        with_app(|a, u| {
+            a.config.theme = pick(
+                vec![ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System],
+                i,
+            );
+            apply_theme(u, &a.config.theme);
+            let _ = a.config.save();
+        })
+    });
+    ui.on_set_browse_ffmpeg(|| {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Locate ffmpeg executable")
+            .pick_file()
+        {
+            with_app(|_, u| u.set_set_ffmpeg_path(p.display().to_string().into()));
+        }
+    });
+    ui.on_set_browse_dir(|| {
+        let current = with_app_get(|u| u.get_set_download_dir().to_string());
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Choose default download folder")
+            .set_directory(&current)
+            .pick_folder()
+        {
+            with_app(|_, u| u.set_set_download_dir(p.display().to_string().into()));
+        }
+    });
+    ui.on_set_open_config(|| {
+        if let Ok(dir) = ytdlp_core::config_dir() {
+            let _ = open::that(dir);
+        }
+    });
+    ui.on_set_save(|| {
+        with_app(|a, u| {
+            let ff = u.get_set_ffmpeg_path().to_string();
+            a.config.ffmpeg_path = if ff.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(ff))
+            };
+            a.config.default_download_dir = PathBuf::from(u.get_set_download_dir().as_str());
+            a.config.max_concurrent_downloads = u.get_set_max_downloads().max(1) as usize;
+            a.config.max_concurrent_transcodes = u.get_set_max_transcodes().max(1) as usize;
+            a.config.use_gpu = u.get_set_gpu();
+            a.apply_config();
+            u.set_saved_notice("Settings saved".into());
+            slint::Timer::single_shot(Duration::from_secs(3), || {
+                with_app(|_, u| u.set_saved_notice("".into()))
+            });
+        })
+    });
+}
 
-        let content = container(content_pane)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding([28, 36, 24, 36]);
+/// Reads a value from the UI without keeping the app borrowed.
+fn with_app_get<T: Default>(f: impl FnOnce(&MainWindow) -> T) -> T {
+    let mut out = T::default();
+    with_app(|_, u| out = f(u));
+    out
+}
 
-        let top_accent = container(Space::with_height(2))
-            .width(Length::Fill)
-            .height(2)
-            .style(theme::top_accent);
-
-        container(
-            column![
-                top_accent,
-                row![sidebar, vertical_rule(0.5), content]
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .style(theme::main_background)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
+fn apply_theme(ui: &MainWindow, theme: &ThemeChoice) {
+    use slint::language::ColorScheme;
+    ui.global::<Palette>().set_color_scheme(match theme {
+        ThemeChoice::Light => ColorScheme::Light,
+        ThemeChoice::Dark => ColorScheme::Dark,
+        ThemeChoice::System => ColorScheme::Unknown,
+    });
 }
 
 impl App {
-    fn sidebar_nav(&self) -> Element<'_, Message> {
-        let is_dark = matches!(self.theme(), Theme::Dark);
-        let nav_item =
-            |icon: theme::NavIcon, label: &'static str, pane: Pane| -> Element<'_, Message> {
-                let active = self.active_pane == pane;
+    fn init_ui(&self, ui: &MainWindow) {
+        let c = &self.config;
+        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_license_text(include_str!("../../../LICENSE").into());
 
-                let icon_widget = svg(theme::nav_icon(icon, active)).width(18).height(18);
+        match std::env::var("CLIPKIT_PANE").as_deref() {
+            Ok("transcoder") => ui.set_page(1),
+            Ok("manager") => ui.set_page(2),
+            Ok("settings") => ui.set_page(3),
+            _ => {}
+        }
+        if std::env::var("CLIPKIT_ADVANCED").is_ok() {
+            ui.set_dl_advanced(true);
+            ui.set_tc_advanced(true);
+        }
+        if std::env::var("CLIPKIT_SETTINGS_TAB").as_deref() == Ok("about") {
+            ui.set_settings_tab(1);
+        }
+        if c.theme != ThemeChoice::System {
+            apply_theme(ui, &c.theme);
+        }
 
-                let content = row![
-                    icon_widget,
-                    Space::with_width(12),
-                    text(label)
-                        .size(theme::size::SUBHEAD)
-                        .style(if active {
-                            iced::theme::Text::Color(theme::color::accent_text(is_dark))
-                        } else {
-                            iced::theme::Text::Color(theme::color::secondary_text(is_dark))
-                        })
-                        .width(Length::Fill),
-                ]
-                .align_items(Alignment::Center);
+        ui.set_dl_jobs(self.dl_model.clone().into());
+        ui.set_tc_jobs(self.tc_model.clone().into());
+        ui.set_releases(self.release_model.clone().into());
+        ui.set_quality_names(names(&VideoQuality::all_variants()));
+        ui.set_container_names(names(&VideoContainer::all_variants()));
+        ui.set_audio_format_names(names(&AudioFormat::all_variants()));
+        ui.set_dl_dir(c.default_download_dir.display().to_string().into());
 
-                button(content)
-                    .width(Length::Fill)
-                    .padding([10, 14])
-                    .style(theme::button::nav(active))
-                    .on_press(Message::PaneSelected(pane))
-                    .into()
-            };
+        let mut presets = vec!["Custom".to_string()];
+        presets.extend(self.presets.iter().map(|p| p.name.clone()));
+        ui.set_tc_preset_names(names(&presets));
+        ui.set_tc_container_names(names(&ContainerFormat::all_variants()));
+        ui.set_tc_vcodec_names(names(&VideoCodec::all_variants()));
+        ui.set_tc_acodec_names(names(&AudioCodec::all_variants()));
+        ui.set_tc_resolution_names(names(&Resolution::all_variants()));
+        ui.set_tc_speed_names(names(&EncodingPreset::all_variants()));
 
-        // Window controls clearance on macOS: traffic lights reside at the top left.
-        // Leaving 52px top padding keeps the logo completely clear and comfortably placed below the controls.
-        #[cfg(target_os = "macos")]
-        const TOP_PADDING: u16 = 52;
-        #[cfg(not(target_os = "macos"))]
-        const TOP_PADDING: u16 = 20;
+        ui.set_set_theme(index_of(
+            &[ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System],
+            &c.theme,
+        ));
+        ui.set_set_gpu(c.use_gpu);
+        ui.set_set_ffmpeg_path(dir_of(&c.ffmpeg_path));
+        ui.set_set_download_dir(c.default_download_dir.display().to_string().into());
+        ui.set_set_max_downloads(c.max_concurrent_downloads as i32);
+        ui.set_set_max_transcodes(c.max_concurrent_transcodes as i32);
 
-        let brand_header = container(
-            row![
-                image(theme::brand_icon_handle()).width(36).height(36),
-                Space::with_width(12),
-                column![
-                    text("ClipKit").size(19).style(iced::theme::Text::Default),
-                    text("Media Toolkit")
-                        .size(11)
-                        .style(iced::theme::Text::Color(theme::color::secondary_text(
-                            is_dark
-                        ))),
-                ]
-                .spacing(1),
-            ]
-            .spacing(0)
-            .align_items(Alignment::Center),
-        )
-        .padding([TOP_PADDING, 18, 18, 18]);
+        self.refresh_tc(ui);
+        self.refresh_manager(ui);
+    }
 
-        // Update-available badge
-        let update_badge: Element<Message> = if let Some(info) = &self.update_available {
-            let url = info.release_url.clone();
-            container(
-                button(
-                    row![
-                        text("↑")
-                            .size(theme::size::CAPTION)
-                            .style(iced::theme::Text::Color(theme::color::accent_text(is_dark))),
-                        Space::with_width(6),
-                        text(format!("{} available", info.version))
-                            .size(theme::size::CAPTION)
-                            .style(iced::theme::Text::Color(theme::color::accent_text(is_dark))),
-                    ]
-                    .align_items(Alignment::Center),
-                )
-                .on_press(Message::OpenReleaseUrl(url))
-                .style(theme::button::ghost())
-                .padding([6, 12]),
-            )
-            .into()
+    fn startup_tasks(&mut self) {
+        let custom = self.config.ffmpeg_path.clone();
+        spawn_ui(
+            async move {
+                tokio::task::spawn_blocking(move || transcoder::detect_ffmpeg(custom.as_deref()))
+                    .await
+                    .ok()
+                    .flatten()
+            },
+            App::ffmpeg_detected,
+        );
+        spawn_ui(yt_dlp_backend::check_for_app_update(), App::set_update);
+    }
+
+    fn apply_config(&mut self) {
+        self.dl_manager
+            .set_ytdlp_path(self.config.active_ytdlp_path());
+        self.tc_manager
+            .set_ffmpeg_path(self.config.ffmpeg_path.clone());
+        let _ = self.config.save();
+    }
+
+    fn set_update(&mut self, ui: &MainWindow, info: Option<AppUpdateInfo>) {
+        self.update_available = info;
+        self.refresh_status(ui);
+    }
+
+    // ── ffmpeg / yt-dlp detection ────────────────────────────────────────────
+
+    fn ffmpeg_detected(&mut self, ui: &MainWindow, path: Option<PathBuf>) {
+        let found = path.or_else(|| self.ffmpeg_manager.managed_path());
+        match found {
+            Some(p) => {
+                self.set_ffmpeg(Some(p.clone()));
+                if self.config.ffmpeg_path.is_none() {
+                    self.config.ffmpeg_path = Some(p.clone());
+                }
+                spawn_ui(
+                    async move {
+                        tokio::task::spawn_blocking(move || transcoder::detect_ffmpeg_version(&p))
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    |a, u, v| {
+                        a.detected_ffmpeg_version = v;
+                        a.refresh_manager(u);
+                    },
+                );
+            }
+            // Nothing installed: fetch a managed build in the background.
+            None => self.download_ffmpeg(ui),
+        }
+        self.refresh_tc(ui);
+        self.refresh_manager(ui);
+    }
+
+    fn set_ffmpeg(&mut self, path: Option<PathBuf>) {
+        self.ffmpeg_available = path.is_some();
+        self.ffmpeg_path = path.clone();
+        self.tc_manager.set_ffmpeg_path(path);
+    }
+
+    fn detect_ytdlp(&self, path: PathBuf) {
+        spawn_ui(
+            async move {
+                tokio::task::spawn_blocking(move || yt_dlp_backend::detect_ytdlp_version(&path))
+                    .await
+                    .ok()
+                    .flatten()
+            },
+            |a, u, v| {
+                a.detected_ytdlp_version = v;
+                a.refresh_manager(u);
+            },
+        );
+    }
+
+    fn download_ffmpeg(&mut self, ui: &MainWindow) {
+        if !auto_download_supported() {
+            self.ffmpeg_error = Some(
+                "Auto-download is not available on this platform. Please install ffmpeg manually."
+                    .to_string(),
+            );
         } else {
-            Space::with_height(0).into()
+            if let Some(h) = self.ffmpeg_abort.take() {
+                h.abort();
+            }
+            self.downloading_ffmpeg = true;
+            self.ffmpeg_progress = 0.0;
+            self.ffmpeg_error = None;
+            let fm = Arc::clone(&self.ffmpeg_manager);
+            self.ffmpeg_abort =
+                Some(tokio::spawn(async move { fm.download_latest().await }).abort_handle());
+        }
+        self.refresh_manager(ui);
+    }
+
+    // ── downloads ────────────────────────────────────────────────────────────
+
+    fn dl_job_at(&self, shown: i32) -> Option<&DownloadJob> {
+        self.dl_jobs.iter().rev().nth(shown as usize)
+    }
+
+    fn tc_job_at(&self, shown: i32) -> Option<&TranscodeJob> {
+        self.tc_jobs.iter().rev().nth(shown as usize)
+    }
+
+    fn start_download(&mut self, ui: &MainWindow) {
+        let url = ui.get_url().trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let content_type = pick(
+            vec![
+                ContentType::VideoAudio,
+                ContentType::AudioOnly,
+                ContentType::SubtitlesOnly,
+            ],
+            ui.get_dl_content_type(),
+        );
+        let preset = DownloadPreset {
+            content_type,
+            video_quality: pick(VideoQuality::all_variants(), ui.get_dl_quality()),
+            video_container: pick(VideoContainer::all_variants(), ui.get_dl_container()),
+            audio_format: pick(AudioFormat::all_variants(), ui.get_dl_audio_format()),
+            embed_metadata: ui.get_dl_embed_metadata(),
+            embed_thumbnail: ui.get_dl_embed_thumbnail(),
+            sponsorblock: ytdlp_core::SponsorBlockOptions {
+                enabled: ui.get_dl_sponsorblock(),
+                ..Default::default()
+            },
+            output_template: ui.get_dl_template().to_string(),
+            subtitles: ytdlp_core::SubtitleOptions {
+                download: ui.get_dl_sub_download(),
+                embed: ui.get_dl_sub_embed(),
+                auto_generated: ui.get_dl_sub_auto(),
+                languages: ui
+                    .get_dl_sub_langs()
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            },
+            prefer_hdr: ui.get_dl_prefer_hdr(),
+            ..Default::default()
         };
 
-        // Runtime status badge (indicates active engine)
-        let engine_status_str = if self.config.use_system_ytdlp {
+        let job = DownloadJob::new(url.clone());
+        let job_id = job.id;
+        prune(&mut self.dl_jobs, |j| {
+            matches!(
+                j.status,
+                DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Cancelled
+            )
+        });
+        self.dl_jobs.push(job);
+
+        self.dl_manager.start_download(DownloadRequest {
+            job_id,
+            url,
+            output_dir: PathBuf::from(ui.get_dl_dir().as_str()),
+            preset,
+        });
+        ui.set_url("".into());
+        self.refresh_downloads(ui);
+    }
+
+    fn refresh_downloads(&self, ui: &MainWindow) {
+        let rows = self
+            .dl_jobs
+            .iter()
+            .rev()
+            .map(|j| {
+                let status = match j.status {
+                    DownloadStatus::Completed => "Completed",
+                    DownloadStatus::Failed => "Failed",
+                    DownloadStatus::Cancelled => "Cancelled",
+                    DownloadStatus::Downloading => "Downloading",
+                    DownloadStatus::Processing => "Processing",
+                    DownloadStatus::Pending => "Pending",
+                };
+                let speed = match (&j.speed, &j.eta) {
+                    (Some(sp), Some(eta)) => format!("{sp} · ETA {eta} · "),
+                    (Some(sp), None) => format!("{sp} · "),
+                    _ => String::new(),
+                };
+                let running = matches!(
+                    j.status,
+                    DownloadStatus::Downloading | DownloadStatus::Processing
+                );
+                let done = j.status == DownloadStatus::Completed;
+                Job {
+                    title: j.title.clone().unwrap_or_else(|| j.url.clone()).into(),
+                    subtitle: j.url.clone().into(),
+                    status: status.into(),
+                    detail: if running {
+                        format!("{speed}{:.0}%", j.progress).into()
+                    } else {
+                        "".into()
+                    },
+                    error: j
+                        .error_detail
+                        .as_ref()
+                        .map(|e| format!("Error: {e}"))
+                        .unwrap_or_default()
+                        .into(),
+                    progress: j.progress,
+                    running,
+                    can_cancel: matches!(
+                        j.status,
+                        DownloadStatus::Downloading | DownloadStatus::Pending
+                    ),
+                    can_open: done && j.output_path.is_some(),
+                    can_open_folder: done,
+                }
+            })
+            .collect::<Vec<_>>();
+        self.dl_model.set_vec(rows);
+        let active = self
+            .dl_jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    DownloadStatus::Downloading | DownloadStatus::Pending
+                )
+            })
+            .count();
+        ui.set_dl_count(count_label(active, self.dl_jobs.len()));
+        self.refresh_status(ui);
+    }
+
+    // ── transcoder ───────────────────────────────────────────────────────────
+
+    /// Any manual tweak turns the selected preset into "Custom".
+    fn customize(&mut self, ui: &MainWindow) {
+        self.preset.name = "Custom".to_string();
+        self.refresh_tc(ui);
+    }
+
+    fn refresh_tc(&self, ui: &MainWindow) {
+        let p = &self.preset;
+        ui.set_tc_preset(
+            self.presets
+                .iter()
+                .position(|x| x.name == p.name)
+                .map_or(0, |i| i as i32 + 1),
+        );
+        ui.set_tc_container(index_of(&ContainerFormat::all_variants(), &p.container));
+        ui.set_tc_vcodec(index_of(&VideoCodec::all_variants(), &p.video_codec));
+        ui.set_tc_acodec(index_of(&AudioCodec::all_variants(), &p.audio_codec));
+        ui.set_tc_resolution(index_of(&Resolution::all_variants(), &p.resolution));
+        ui.set_tc_speed(index_of(&EncodingPreset::all_variants(), &p.speed));
+        ui.set_tc_crf(p.crf as f32);
+        ui.set_tc_hdr_available(p.container.supports_hdr());
+        ui.set_tc_hdr(matches!(p.hdr_policy, HdrPolicy::Preserve));
+        ui.set_ffmpeg_ok(self.ffmpeg_available);
+        ui.set_tc_can_start(self.tc_input.is_some() && self.ffmpeg_available);
+        ui.set_tc_input_name(
+            self.tc_input
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_tc_output_dir(dir_of(&self.tc_output_dir));
+
+        let request = TranscodeRequest {
+            job_id: Uuid::nil(),
+            input: self
+                .tc_input
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("input.mp4")),
+            output: PathBuf::from("output.ext"),
+            preset: p.clone(),
+        };
+        ui.set_tc_command(
+            format!(
+                "ffmpeg {}",
+                transcoder::build_ffmpeg_args(&request).join(" ")
+            )
+            .into(),
+        );
+        self.refresh_status(ui);
+    }
+
+    fn start_transcode(&mut self, ui: &MainWindow) {
+        let Some(input) = self.tc_input.clone() else {
+            return;
+        };
+        let ext = match &self.preset.container {
+            ContainerFormat::Mp4 => "mp4",
+            ContainerFormat::Mkv => "mkv",
+            ContainerFormat::WebM => "webm",
+            ContainerFormat::Mov => "mov",
+            ContainerFormat::Avi => "avi",
+            ContainerFormat::Flv => "flv",
+            ContainerFormat::Mp3 => "mp3",
+            ContainerFormat::Aac => "aac",
+            ContainerFormat::Flac => "flac",
+            ContainerFormat::Ogg => "ogg",
+            ContainerFormat::Wav => "wav",
+            ContainerFormat::Wma => "wma",
+            ContainerFormat::M4a => "m4a",
+            ContainerFormat::ThreeGp => "3gp",
+            ContainerFormat::Ts => "ts",
+            ContainerFormat::Vob => "vob",
+            ContainerFormat::Gif => "gif",
+        };
+        let stem = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "output".to_string());
+        let base_dir = self.tc_output_dir.clone().unwrap_or_else(|| {
+            input
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+        let mut output = base_dir.join(format!("{stem}_transcoded.{ext}"));
+        if output == input {
+            output = base_dir.join(format!("{stem}_transcoded_out.{ext}"));
+        }
+
+        prune(&mut self.tc_jobs, |j| {
+            matches!(
+                j.status,
+                TranscodeStatus::Completed | TranscodeStatus::Failed | TranscodeStatus::Cancelled
+            )
+        });
+        let mut job = TranscodeJob::new(input.clone(), output.clone());
+        job.preset = Some(self.preset.clone());
+        let job_id = job.id;
+        self.tc_jobs.push(job);
+
+        self.tc_manager.start_transcode(TranscodeRequest {
+            job_id,
+            input,
+            output,
+            preset: self.preset.clone(),
+        });
+        self.refresh_transcodes(ui);
+    }
+
+    fn refresh_transcodes(&self, ui: &MainWindow) {
+        let rows = self
+            .tc_jobs
+            .iter()
+            .rev()
+            .map(|j| {
+                let status = match j.status {
+                    TranscodeStatus::Completed => "Completed",
+                    TranscodeStatus::Failed => "Failed",
+                    TranscodeStatus::Cancelled => "Cancelled",
+                    TranscodeStatus::Running => "Running",
+                    TranscodeStatus::Pending => "Pending",
+                };
+                let running = j.status == TranscodeStatus::Running;
+                let fps = j.fps.map(|f| format!("{f:.0} fps · ")).unwrap_or_default();
+                Job {
+                    title: j
+                        .input
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                        .into(),
+                    subtitle: j
+                        .preset
+                        .as_ref()
+                        .map_or("(preset)".to_string(), |p| p.name.clone())
+                        .into(),
+                    status: status.into(),
+                    detail: if running {
+                        format!("{fps}{:.0}%", j.progress).into()
+                    } else {
+                        "".into()
+                    },
+                    error: j
+                        .error_detail
+                        .as_ref()
+                        .map(|e| format!("Error: {e}"))
+                        .unwrap_or_default()
+                        .into(),
+                    progress: j.progress,
+                    running,
+                    can_cancel: matches!(
+                        j.status,
+                        TranscodeStatus::Running | TranscodeStatus::Pending
+                    ),
+                    can_open: j.status == TranscodeStatus::Completed,
+                    can_open_folder: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        self.tc_model.set_vec(rows);
+        let active = self
+            .tc_jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    TranscodeStatus::Running | TranscodeStatus::Pending
+                )
+            })
+            .count();
+        ui.set_tc_count(count_label(active, self.tc_jobs.len()));
+        self.refresh_status(ui);
+    }
+
+    // ── manager + status ─────────────────────────────────────────────────────
+
+    fn refresh_manager(&self, ui: &MainWindow) {
+        ui.set_yt_version(
+            self.active_version
+                .clone()
+                .unwrap_or_else(|| "No version configured".to_string())
+                .into(),
+        );
+        ui.set_yt_path(
+            self.active_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "—".to_string())
+                .into(),
+        );
+        ui.set_yt_reported(
+            self.detected_ytdlp_version
+                .as_ref()
+                .map(|v| format!("Reported: {v}"))
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_yt_error(self.ytdlp_error.clone().unwrap_or_default().into());
+        ui.set_yt_system_path(dir_of(&self.system_path));
+        ui.set_yt_loading(self.loading_ytdlp);
+        ui.set_yt_downloading(self.downloading_version.clone().unwrap_or_default().into());
+        ui.set_yt_progress(self.ytdlp_progress);
+
+        let rows = self
+            .versions
+            .iter()
+            .map(|v| {
+                let state = if self.active_version.as_deref() == Some(v.tag_name.as_str()) {
+                    3
+                } else if self.downloading_version.as_deref() == Some(v.tag_name.as_str()) {
+                    1
+                } else if self.version_manager.is_version_installed(&v.tag_name) {
+                    2
+                } else {
+                    0
+                };
+                Release {
+                    tag: v.tag_name.clone().into(),
+                    date: v.published_at.format("%Y-%m-%d").to_string().into(),
+                    kind: if v.is_prerelease {
+                        "pre-release"
+                    } else {
+                        "stable"
+                    }
+                    .into(),
+                    state,
+                }
+            })
+            .collect::<Vec<_>>();
+        self.release_model.set_vec(rows);
+
+        ui.set_ff_version(
+            if self.ffmpeg_path.is_some() {
+                self.detected_ffmpeg_version
+                    .as_deref()
+                    .unwrap_or("Detected")
+            } else {
+                "Not found"
+            }
+            .into(),
+        );
+        ui.set_ff_path(
+            self.ffmpeg_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "—".to_string())
+                .into(),
+        );
+        ui.set_ff_error(self.ffmpeg_error.clone().unwrap_or_default().into());
+        ui.set_ff_downloading(self.downloading_ffmpeg);
+        ui.set_ff_progress(self.ffmpeg_progress);
+        ui.set_ff_can_download(auto_download_supported());
+        ui.set_ff_download_text(
+            if self.ffmpeg_path.is_some() {
+                "Update to Latest ffmpeg"
+            } else {
+                "Download Latest ffmpeg"
+            }
+            .into(),
+        );
+        self.refresh_status(ui);
+    }
+
+    fn refresh_status(&self, ui: &MainWindow) {
+        let engine = if self.config.use_system_ytdlp {
             "System yt-dlp".to_string()
         } else {
             match &self.config.active_ytdlp_version {
-                Some(v) => format!("yt-dlp {}", v),
+                Some(v) => format!("yt-dlp {v}"),
                 None => "yt-dlp ready".to_string(),
             }
         };
+        let ffmpeg = if self.ffmpeg_available {
+            "ffmpeg ready"
+        } else if self.downloading_ffmpeg {
+            "ffmpeg downloading…"
+        } else {
+            "ffmpeg not found"
+        };
+        let active = self
+            .dl_jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    DownloadStatus::Downloading | DownloadStatus::Pending
+                )
+            })
+            .count()
+            + self
+                .tc_jobs
+                .iter()
+                .filter(|j| {
+                    matches!(
+                        j.status,
+                        TranscodeStatus::Running | TranscodeStatus::Pending
+                    )
+                })
+                .count();
+        let tail = if active > 0 {
+            format!("{active} active")
+        } else {
+            "Idle".to_string()
+        };
+        ui.set_status(format!("{engine}  ·  {ffmpeg}  ·  {tail}").into());
+        ui.set_update_text(
+            self.update_available
+                .as_ref()
+                .map(|i| format!("Update {} available", i.version))
+                .unwrap_or_default()
+                .into(),
+        );
+    }
 
-        let engine_pill = container(
-            row![
-                container(Space::with_width(6).height(6)).style(|_t: &iced::Theme| {
-                    container::Appearance {
-                        background: Some(iced::Background::Color(theme::color::success())),
-                        border: iced::Border {
-                            radius: 3.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
+    // ── events ───────────────────────────────────────────────────────────────
+
+    fn handle_event(&mut self, event: &AppEvent, ui: &MainWindow) {
+        match event {
+            AppEvent::DownloadProgress { job_id, progress } => {
+                if let Some(j) = self.dl_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.status = DownloadStatus::Downloading;
+                    j.progress = progress.percent;
+                    j.speed = progress.speed.clone();
+                    j.eta = progress.eta.clone();
+                }
+                self.refresh_downloads(ui);
+            }
+            AppEvent::DownloadTitle { job_id, title } => {
+                if let Some(j) = self.dl_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.title = Some(title.clone());
+                }
+                self.refresh_downloads(ui);
+            }
+            AppEvent::DownloadOutputPath { job_id, path } => {
+                if let Some(j) = self.dl_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.output_path = Some(path.clone());
+                }
+                self.refresh_downloads(ui);
+            }
+            AppEvent::DownloadCompleted { job_id, .. } => {
+                if let Some(j) = self.dl_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.status = DownloadStatus::Completed;
+                    j.progress = 100.0;
+                }
+                self.refresh_downloads(ui);
+            }
+            AppEvent::DownloadFailed { job_id, error } => {
+                if let Some(j) = self.dl_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.status = DownloadStatus::Failed;
+                    j.error_detail = Some(error.clone());
+                }
+                self.refresh_downloads(ui);
+            }
+            AppEvent::DownloadCancelled { job_id } => {
+                if let Some(j) = self.dl_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.status = DownloadStatus::Cancelled;
+                }
+                self.refresh_downloads(ui);
+            }
+
+            AppEvent::TranscodeProgress { job_id, progress } => {
+                if let Some(j) = self.tc_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.status = TranscodeStatus::Running;
+                    j.progress = progress.percent;
+                    j.fps = progress.fps;
+                    j.eta = progress.eta;
+                }
+                self.refresh_transcodes(ui);
+            }
+            AppEvent::TranscodeCompleted { job_id, result } => {
+                if let Some(j) = self.tc_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.status = TranscodeStatus::Completed;
+                    j.progress = 100.0;
+                    j.output = result.output_path.clone();
+                }
+                self.refresh_transcodes(ui);
+            }
+            AppEvent::TranscodeFailed { job_id, error } => {
+                if let Some(j) = self.tc_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.status = TranscodeStatus::Failed;
+                    j.error_detail = Some(error.clone());
+                }
+                self.refresh_transcodes(ui);
+            }
+            AppEvent::TranscodeCancelled { job_id } => {
+                if let Some(j) = self.tc_jobs.iter_mut().find(|j| j.id == *job_id) {
+                    j.status = TranscodeStatus::Cancelled;
+                }
+                self.refresh_transcodes(ui);
+            }
+
+            AppEvent::YtDlpVersionsFetched(result) => {
+                self.loading_ytdlp = false;
+                match result {
+                    Ok(v) => {
+                        self.versions = v.clone();
+                        self.ytdlp_error = None;
                     }
-                }),
-                Space::with_width(8),
-                text(engine_status_str)
-                    .size(11)
-                    .style(iced::theme::Text::Color(theme::color::secondary_text(
-                        is_dark
-                    ))),
-            ]
-            .align_items(Alignment::Center),
-        )
-        .padding([4, 10])
-        .style(|_t: &iced::Theme| container::Appearance {
-            background: Some(iced::Background::Color(iced::Color::from_rgba(
-                0.0, 0.0, 0.0, 0.15,
-            ))),
-            border: iced::Border {
-                radius: 6.0.into(),
-                width: 0.5,
-                color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.05),
-            },
-            ..Default::default()
-        });
-
-        column![
-            brand_header,
-            container(
-                column![
-                    nav_item(theme::NavIcon::Download, "Downloads", Pane::Download),
-                    Space::with_height(4),
-                    nav_item(theme::NavIcon::Transcoder, "Transcoder", Pane::Transcoder),
-                ]
-                .spacing(0),
-            )
-            .padding([0, 12]),
-            Space::with_height(Length::Fill),
-            container(column![update_badge, Space::with_height(6), engine_pill].spacing(0))
-                .padding([0, 14]),
-            Space::with_height(10),
-            container(horizontal_rule(1).style(theme::divider))
-                .width(Length::Fill)
-                .padding([0, 16, 10, 16]),
-            container(nav_item(
-                theme::NavIcon::Settings,
-                "Settings",
-                Pane::Settings
-            ))
-            .padding([0, 12]),
-            container(
-                text(concat!("v", env!("CARGO_PKG_VERSION")))
-                    .size(11)
-                    .style(iced::theme::Text::Color(theme::color::tertiary())),
-            )
-            .padding([8, 18, 14, 18]),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_items(Alignment::Start)
-        .into()
+                    Err(e) => self.ytdlp_error = Some(e.clone()),
+                }
+                self.refresh_manager(ui);
+            }
+            AppEvent::YtDlpBinaryDownloadProgress { version, percent } => {
+                if self.downloading_version.as_deref() == Some(version.as_str()) {
+                    self.ytdlp_progress = *percent;
+                    self.refresh_manager(ui);
+                }
+            }
+            AppEvent::YtDlpBinaryDownloaded { version, path } => {
+                self.downloading_version = None;
+                self.ytdlp_progress = 0.0;
+                self.ytdlp_abort = None;
+                self.active_version = Some(version.clone());
+                self.active_path = Some(path.clone());
+                self.ytdlp_error = None;
+                self.config.active_ytdlp_version = Some(version.clone());
+                self.config.use_system_ytdlp = false;
+                self.dl_manager.set_ytdlp_path(Some(path.clone()));
+                let _ = self.config.save();
+                self.detect_ytdlp(path.clone());
+                self.refresh_manager(ui);
+            }
+            AppEvent::YtDlpBinaryDownloadFailed { error, .. } => {
+                self.downloading_version = None;
+                self.ytdlp_progress = 0.0;
+                self.ytdlp_abort = None;
+                self.ytdlp_error = Some(error.clone());
+                self.refresh_manager(ui);
+            }
+            AppEvent::FfmpegDownloadProgress { percent } => {
+                self.ffmpeg_progress = *percent;
+                self.refresh_manager(ui);
+            }
+            AppEvent::FfmpegDownloaded { path, version } => {
+                self.downloading_ffmpeg = false;
+                self.ffmpeg_progress = 0.0;
+                self.ffmpeg_abort = None;
+                self.ffmpeg_error = None;
+                self.detected_ffmpeg_version = Some(version.clone());
+                self.config.ffmpeg_path = Some(path.clone());
+                self.config.managed_ffmpeg_version = Some(version.clone());
+                self.set_ffmpeg(Some(path.clone()));
+                let _ = self.config.save();
+                self.refresh_tc(ui);
+                self.refresh_manager(ui);
+            }
+            AppEvent::FfmpegDownloadFailed { error } => {
+                self.downloading_ffmpeg = false;
+                self.ffmpeg_progress = 0.0;
+                self.ffmpeg_abort = None;
+                self.ffmpeg_error = Some(error.clone());
+                self.refresh_manager(ui);
+            }
+            _ => {}
+        }
     }
 }
 
-#[cfg(target_os = "macos")]
-#[allow(unexpected_cfgs)]
-pub fn init_macos_menu() -> muda::Menu {
-    use muda::{AboutMetadata, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-
-    // Ensure NSApp activation policy is Regular and app is active
-    unsafe {
-        use objc::{class, msg_send, sel, sel_impl};
-        let app: *mut objc::runtime::Object = msg_send![class!(NSApplication), sharedApplication];
-        if !app.is_null() {
-            let _: () = msg_send![app, setActivationPolicy: 0isize]; // NSApplicationActivationPolicyRegular = 0
-            let _: () = msg_send![app, activateIgnoringOtherApps: true];
-        }
+/// Drops the oldest finished jobs once the list reaches `MAX_JOBS`, bounding memory.
+fn prune<T>(jobs: &mut Vec<T>, finished: impl Fn(&T) -> bool) {
+    if jobs.len() >= MAX_JOBS {
+        let mut excess = jobs.len() - MAX_JOBS + 1;
+        jobs.retain(|j| {
+            if excess > 0 && finished(j) {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
-
-    let menu = Menu::new();
-
-    // App Menu ("ClipKit")
-    let app_menu = Submenu::new("ClipKit", true);
-    let _ = app_menu.append_items(&[
-        &PredefinedMenuItem::about(
-            None,
-            Some(AboutMetadata {
-                name: Some("ClipKit".into()),
-                version: Some(env!("CARGO_PKG_VERSION").into()),
-                authors: Some(vec!["ClipKit Contributors".into()]),
-                comments: Some("Native desktop media download & transcode engine".into()),
-                ..Default::default()
-            }),
-        ),
-        &MenuItem::with_id(
-            MenuId::new("menu-help-check-updates"),
-            "Check for Updates…",
-            true,
-            None,
-        ),
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id(
-            MenuId::new("menu-pane-settings"),
-            "Settings…",
-            true,
-            "CmdOrCtrl+,".parse().ok(),
-        ),
-        &PredefinedMenuItem::separator(),
-        &PredefinedMenuItem::services(None),
-        &PredefinedMenuItem::separator(),
-        &PredefinedMenuItem::hide(None),
-        &PredefinedMenuItem::hide_others(None),
-        &PredefinedMenuItem::show_all(None),
-        &PredefinedMenuItem::separator(),
-        &PredefinedMenuItem::quit(None),
-    ]);
-
-    // File Menu
-    let file_menu = Submenu::new("File", true);
-    let _ = file_menu.append_items(&[
-        &MenuItem::with_id(
-            MenuId::new("menu-nav-download"),
-            "New Download",
-            true,
-            "CmdOrCtrl+N".parse().ok(),
-        ),
-        &PredefinedMenuItem::separator(),
-        &PredefinedMenuItem::close_window(None),
-    ]);
-
-    // Edit Menu
-    let edit_menu = Submenu::new("Edit", true);
-    let _ = edit_menu.append_items(&[
-        &PredefinedMenuItem::undo(None),
-        &PredefinedMenuItem::redo(None),
-        &PredefinedMenuItem::separator(),
-        &PredefinedMenuItem::cut(None),
-        &PredefinedMenuItem::copy(None),
-        &PredefinedMenuItem::paste(None),
-        &PredefinedMenuItem::select_all(None),
-    ]);
-
-    // View / Navigation Menu
-    let view_menu = Submenu::new("View", true);
-    let _ = view_menu.append_items(&[
-        &MenuItem::with_id(
-            MenuId::new("menu-pane-download"),
-            "Downloads",
-            true,
-            "CmdOrCtrl+1".parse().ok(),
-        ),
-        &MenuItem::with_id(
-            MenuId::new("menu-pane-transcode"),
-            "Transcoder",
-            true,
-            "CmdOrCtrl+2".parse().ok(),
-        ),
-        &MenuItem::with_id(
-            MenuId::new("menu-pane-settings"),
-            "Settings",
-            true,
-            "CmdOrCtrl+3".parse().ok(),
-        ),
-    ]);
-
-    // Window Menu
-    let window_menu = Submenu::new("Window", true);
-    let _ = window_menu.append_items(&[
-        &PredefinedMenuItem::minimize(None),
-        &PredefinedMenuItem::maximize(None),
-        &PredefinedMenuItem::separator(),
-        &PredefinedMenuItem::bring_all_to_front(None),
-    ]);
-
-    // Help Menu
-    let help_menu = Submenu::new("Help", true);
-    let _ = help_menu.append_items(&[
-        &MenuItem::with_id(
-            MenuId::new("menu-help-repo"),
-            "ClipKit on GitHub",
-            true,
-            None,
-        ),
-        &MenuItem::with_id(
-            MenuId::new("menu-help-issues"),
-            "Report an Issue…",
-            true,
-            None,
-        ),
-    ]);
-
-    let _ = menu.append_items(&[
-        &app_menu,
-        &file_menu,
-        &edit_menu,
-        &view_menu,
-        &window_menu,
-        &help_menu,
-    ]);
-
-    menu.init_for_nsapp();
-    menu
 }

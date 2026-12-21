@@ -1,6 +1,6 @@
 # AGENTS.md — ClipKit (rust-clipkit)
 
-ClipKit is a native desktop GUI (Rust + [Iced](https://github.com/iced-rs/iced) 0.12, Tokio) for a command-line media download engine (yt-dlp, managed in `crates/yt_dlp_backend`) plus an ffmpeg-based transcoder with HDR/Dolby Vision-aware presets. It targets Windows, macOS and Linux.
+ClipKit is a native desktop GUI (Rust + [Slint](https://slint.dev) 1.17 (native widget style), Tokio) for a command-line media download engine (yt-dlp, managed in `crates/yt_dlp_backend`) plus an ffmpeg-based transcoder with HDR/Dolby Vision-aware presets. It targets Windows, macOS and Linux.
 
 ## Current state
 
@@ -35,9 +35,9 @@ Windows with Application Control policies: build with `CARGO_TARGET_DIR=C:\Progr
 | `crates/core` | Config persistence, job models (`DownloadJob`, `TranscodeJob`), presets, events |
 | `crates/yt_dlp_backend` | GitHub release listing, engine binary download/activation, option mapping, download process + progress parsing, self-update |
 | `crates/transcoder` | ffmpeg detection/management, transcode engine, HDR/DV handling |
-| `crates/gui` | Iced app state (`app.rs`), panes (`download`, `manager`, `transcoder`, `settings`), theme, bundled Inter font |
+| `crates/gui` | Slint UI (`ui/app.slint`: sidebar, per-pane toolbar, status bar) and app state/glue (`app.rs`) |
 
-Events flow from Tokio tasks → `tokio::sync::broadcast` → Iced subscription → UI messages. The UI thread never blocks. Config lives in the platform config dir (`%APPDATA%\clipkit`, `~/.config/clipkit`); engine binaries in `%LOCALAPPDATA%\clipkit\bin\<version>` or `~/.local/share/clipkit/bin/<version>`.
+Events flow from Tokio tasks → `tokio::sync::broadcast` → `slint::invoke_from_event_loop` → UI state. The UI thread never blocks. Config lives in the platform config dir (`%APPDATA%\clipkit`, `~/.config/clipkit`); engine binaries in `%LOCALAPPDATA%\clipkit\bin\<version>` or `~/.local/share/clipkit/bin/<version>`.
 
 ## Rules
 

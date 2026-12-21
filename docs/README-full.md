@@ -1,6 +1,6 @@
 # ClipKit
 
-A high-performance, native GUI media toolkit for downloads and FFmpeg transcoding — built in Rust with [Iced](https://github.com/iced-rs/iced) 0.12 and Tokio, aligned with Apple Human Interface Guidelines.
+A high-performance, native GUI media toolkit for downloads and FFmpeg transcoding — built in Rust with [Slint](https://slint.dev) 1.17 (native widget style) and Tokio, aligned with Apple Human Interface Guidelines.
 
 ![ClipKit Hero](screenshots/01-download-pane.png)
 
@@ -143,13 +143,13 @@ crates/
   core/             # Config, models (DownloadJob, TranscodeJob, …), presets
   yt_dlp_backend/   # GitHub release fetcher, binary downloader, engine process manager
   transcoder/       # ffmpeg detection and transcode engine (HDR/DV handling)
-  gui/              # Iced application — all panes and app state
+  gui/              # Slint application — ui/app.slint + app state
 ```
 
 ## Architecture notes
 
 - All heavy work (process I/O, HTTP) runs inside Tokio tasks.
-- Events flow from background tasks → `tokio::sync::broadcast` channel → Iced subscription → UI messages. The UI thread is never blocked.
+- Events flow from background tasks → `tokio::sync::broadcast` channel → `slint::invoke_from_event_loop` → UI state. The UI thread is never blocked.
 - Config is persisted to the platform-appropriate directory (`%APPDATA%\clipkit` on Windows, `~/.config/clipkit` on Linux/macOS).
 - Engine binaries are stored in `%LOCALAPPDATA%\clipkit\bin\<version>\` (Windows) or `~/.local/share/clipkit/bin/<version>/` (Linux/macOS).
 

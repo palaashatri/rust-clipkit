@@ -1,0 +1,889 @@
+import {
+    Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView,
+    Slider, SpinBox, TextEdit
+} from "std-widgets.slint";
+
+// Lets Rust force light/dark; "System" leaves the OS scheme in charge.
+export { Palette }
+
+export struct Job {
+    title: string,
+    subtitle: string,
+    status: string,
+    detail: string,
+    error: string,
+    progress: float,
+    running: bool,
+    can-cancel: bool,
+    can-open: bool,
+    can-open-folder: bool,
+}
+
+// state: 0 = not installed, 1 = downloading, 2 = installed, 3 = active
+export struct Release {
+    tag: string,
+    date: string,
+    kind: string,
+    state: int,
+}
+
+// Same recipe as jvosk (FlatLaf): neutral system surfaces, no custom radii, no
+// custom buttons. The brand coral only marks the selected tab and progress.
+global Brand {
+    out property <color> accent: #FF7750;
+    out property <color> line: Palette.foreground.with-alpha(0.14);
+    out property <color> dim: Palette.foreground.with-alpha(0.62);
+    out property <color> hover: Palette.foreground.with-alpha(0.08);
+    out property <color> danger: Palette.color-scheme == ColorScheme.dark ? #FF6B6B : #C62828;
+}
+
+component Dim inherits Text {
+    color: Brand.dim;
+    font-size: 12px;
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+component Rule inherits Rectangle {
+    height: 1px;
+    background: Brand.line;
+}
+
+// Borderless toolbar button: only a hover fill, like a Swing JToolBar button.
+component ToolButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+    width: label.preferred-width + 20px;
+    height: 26px;
+    border-radius: 4px;
+    background: ta.pressed ? Brand.line : ta.has-hover && root.enabled ? Brand.hover : transparent;
+    label := Text {
+        text: root.text;
+        opacity: root.enabled ? 1 : 0.4;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+component MenuTitle inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    width: label.preferred-width + 20px;
+    height: 24px;
+    border-radius: 4px;
+    background: ta.pressed ? Brand.line : ta.has-hover ? Brand.hover : transparent;
+    label := Text { text: root.text; horizontal-alignment: center; vertical-alignment: center; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// kind: 0 minimize, 1 maximize/restore, 2 close (glyphs drawn, no font dependency)
+component WinButton inherits Rectangle {
+    in property <int> kind;
+    callback clicked;
+    width: 46px;
+    background: ta.has-hover ? (root.kind == 2 ? #C42B1C : Brand.hover) : transparent;
+    Rectangle {
+        visible: root.kind == 0;
+        width: 10px;
+        height: 1px;
+        background: ta.has-hover && root.kind == 2 ? white : Palette.foreground;
+    }
+    Rectangle {
+        visible: root.kind == 1;
+        width: 10px;
+        height: 10px;
+        border-width: 1px;
+        border-color: Palette.foreground;
+    }
+    Path {
+        visible: root.kind == 2;
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: ta.has-hover ? white : Palette.foreground;
+        stroke-width: 1px;
+        MoveTo { x: 0; y: 0; }
+        LineTo { x: 10; y: 10; }
+        MoveTo { x: 10; y: 0; }
+        LineTo { x: 0; y: 10; }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component NavTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked;
+    width: label.preferred-width + 24px;
+    background: !root.selected && ta.has-hover ? Brand.hover : transparent;
+    label := Text {
+        text: root.text;
+        font-weight: root.selected ? 700 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: root.selected ? Brand.accent : transparent;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component FormRow inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 10px;
+    Text {
+        text: root.label;
+        width: 120px;
+        vertical-alignment: center;
+    }
+}
+
+component Bar inherits Rectangle {
+    in property <float> value;
+    height: 4px;
+    border-radius: 2px;
+    background: Brand.line;
+    Rectangle {
+        width: parent.width * Math.clamp(root.value, 0, 1);
+        height: parent.height;
+        border-radius: 2px;
+        background: Brand.accent;
+    }
+}
+
+component EmptyState inherits VerticalLayout {
+    in property <string> title;
+    in property <string> detail;
+    alignment: center;
+    spacing: 4px;
+    Text { text: root.title; font-size: 15px; font-weight: 600; horizontal-alignment: center; }
+    Dim { text: root.detail; horizontal-alignment: center; }
+}
+
+// Edge-to-edge table with a hairline above and below (jvosk's matte border).
+// Fixed column widths keep header cells and rows aligned.
+component JobList inherits Rectangle {
+    in property <[Job]> jobs;
+    in property <string> count;
+    in property <string> empty-title;
+    in property <string> empty-detail;
+    callback cancel(int);
+    callback open-file(int);
+    callback open-folder(int);
+    background: Palette.control-background;
+    VerticalLayout {
+        Rule { }
+        Rectangle {
+            height: 24px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 12px;
+                Dim { text: "Name" + (root.count != "" ? "  ·  " + root.count : ""); horizontal-stretch: 1; }
+                Dim { text: "Status"; width: 90px; }
+                Dim { text: "Progress"; width: 180px; }
+                Dim { text: "Speed / ETA"; width: 140px; }
+                Rectangle { width: 170px; }
+            }
+            Rule { y: parent.height - 1px; }
+        }
+        if root.jobs.length == 0: EmptyState {
+            vertical-stretch: 1;
+            title: root.empty-title;
+            detail: root.empty-detail;
+        }
+        if root.jobs.length > 0: ListView {
+            vertical-stretch: 1;
+            for job[i] in root.jobs: Rectangle {
+                height: 42px;
+                background: row-ta.has-hover ? Brand.hover : transparent;
+                row-ta := TouchArea { }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text { text: job.title; overflow: elide; }
+                        Dim {
+                            text: job.error != "" ? job.error : job.subtitle;
+                            color: job.error != "" ? Brand.danger : Brand.dim;
+                        }
+                    }
+                    Text { text: job.status; width: 90px; vertical-alignment: center; }
+                    VerticalLayout {
+                        width: 180px;
+                        alignment: center;
+                        if job.running: Bar { value: job.progress / 100; }
+                    }
+                    Dim { text: job.detail; width: 140px; }
+                    VerticalLayout {
+                        width: 170px;
+                        alignment: center;
+                        HorizontalLayout {
+                        alignment: end;
+                        spacing: 2px;
+                        if job.can-open: ToolButton { text: "Open"; clicked => { root.open-file(i); } }
+                        if job.can-open-folder: ToolButton { text: "Folder"; clicked => { root.open-folder(i); } }
+                        if job.can-cancel: ToolButton { text: "Cancel"; clicked => { root.cancel(i); } }
+                        }
+                    }
+                }
+                Rule { y: parent.height - 1px; }
+            }
+        }
+        Rule { }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "ClipKit";
+    no-frame: root.custom-chrome;
+    default-font-size: 13px;
+    icon: @image-url("../../../assets/brand/icon-256.png");
+    preferred-width: 1100px;
+    preferred-height: 750px;
+    min-width: 900px;
+    min-height: 600px;
+
+    // ── shell ──
+    in-out property <int> page: 0; // 0 Download, 1 Transcode, 2 Manager, 3 Settings
+    in property <string> status;
+    in property <string> update-text;
+    in property <string> app-version;
+    callback open-url(string);
+    callback open-update();
+    callback check-updates();
+    // Windows/Linux draw their own title bar + menus; macOS keeps native chrome.
+    in property <bool> custom-chrome: true;
+    callback quit();
+    callback win-minimize();
+    callback win-maximize();
+    callback win-drag();
+
+    // ── download ──
+    in-out property <string> url;
+    in-out property <int> dl-content-type: 0;
+    in-out property <int> dl-quality: 0;
+    in-out property <int> dl-container: 0;
+    in-out property <int> dl-audio-format: 0;
+    in-out property <string> dl-dir;
+    in-out property <bool> dl-advanced: false;
+    in-out property <bool> dl-prefer-hdr: true;
+    in-out property <bool> dl-embed-metadata: true;
+    in-out property <bool> dl-embed-thumbnail: false;
+    in-out property <bool> dl-sponsorblock: false;
+    in-out property <string> dl-template: "%(title)s.%(ext)s";
+    in-out property <bool> dl-sub-download: false;
+    in-out property <bool> dl-sub-embed: false;
+    in-out property <bool> dl-sub-auto: false;
+    in-out property <string> dl-sub-langs: "en";
+    in property <[string]> quality-names;
+    in property <[string]> container-names;
+    in property <[string]> audio-format-names;
+    in property <[Job]> dl-jobs;
+    in property <string> dl-count;
+    callback dl-start();
+    callback dl-pick-dir();
+    callback dl-cancel(int);
+    callback dl-open-file(int);
+    callback dl-open-folder(int);
+
+    // ── transcode ──
+    in property <bool> ffmpeg-ok: false;
+    in property <string> tc-input-name;
+    in property <string> tc-output-dir;
+    in property <bool> tc-can-start: false;
+    in property <[string]> tc-preset-names;
+    in property <[string]> tc-container-names;
+    in property <[string]> tc-vcodec-names;
+    in property <[string]> tc-acodec-names;
+    in property <[string]> tc-resolution-names;
+    in property <[string]> tc-speed-names;
+    in-out property <int> tc-preset: 0;
+    in-out property <int> tc-container: 0;
+    in-out property <int> tc-vcodec: 0;
+    in-out property <int> tc-acodec: 0;
+    in-out property <int> tc-resolution: 0;
+    in-out property <int> tc-speed: 0;
+    in-out property <float> tc-crf: 18;
+    in property <bool> tc-hdr-available: false;
+    in-out property <bool> tc-hdr: false;
+    in-out property <bool> tc-advanced: false;
+    in-out property <bool> tc-show-command: false;
+    in property <string> tc-command;
+    in property <[Job]> tc-jobs;
+    in property <string> tc-count;
+    callback tc-pick-input();
+    callback tc-pick-dir();
+    callback tc-start();
+    callback tc-cancel(int);
+    callback tc-open-file(int);
+    callback tc-preset-changed(int);
+    callback tc-container-changed(int);
+    callback tc-vcodec-changed(int);
+    callback tc-acodec-changed(int);
+    callback tc-resolution-changed(int);
+    callback tc-speed-changed(int);
+    callback tc-crf-changed(int);
+    callback tc-hdr-changed(bool);
+
+    // ── manager ──
+    in property <string> yt-version;
+    in property <string> yt-path;
+    in property <string> yt-reported;
+    in property <string> yt-error;
+    in property <string> yt-system-path;
+    in property <bool> yt-loading: false;
+    in property <string> yt-downloading;
+    in property <float> yt-progress;
+    in property <[Release]> releases;
+    in property <string> ff-version;
+    in property <string> ff-path;
+    in property <string> ff-error;
+    in property <bool> ff-downloading: false;
+    in property <float> ff-progress;
+    in property <bool> ff-can-download: false;
+    in property <string> ff-download-text;
+    callback yt-fetch();
+    callback yt-use-system();
+    callback yt-open-dir();
+    callback yt-cancel();
+    callback yt-download(int);
+    callback yt-activate(int);
+    callback ff-download();
+    callback ff-cancel();
+    callback ff-open-dir();
+
+    // ── settings ──
+    in-out property <int> settings-tab: 0;
+    in-out property <int> set-theme: 2; // 0 Light, 1 Dark, 2 System
+    in-out property <bool> set-gpu: true;
+    in-out property <string> set-ffmpeg-path;
+    in-out property <string> set-download-dir;
+    in-out property <int> set-max-downloads: 3;
+    in-out property <int> set-max-transcodes: 2;
+    in property <string> license-text;
+    in property <string> saved-notice;
+    callback set-theme-changed(int);
+    callback set-browse-ffmpeg();
+    callback set-browse-dir();
+    callback set-open-config();
+    callback set-save();
+
+    // Native menu bar (macOS keeps its own title bar and menu).
+    if !root.custom-chrome: MenuBar {
+        Menu {
+            title: "File";
+            MenuItem { title: "New Download"; shortcut: @keys(Control + N); activated => { root.page = 0; } }
+            MenuSeparator {}
+            MenuItem { title: "Quit"; activated => { root.quit(); } }
+        }
+        Menu {
+            title: "View";
+            MenuItem { title: "Download"; shortcut: @keys(Control + "1"); activated => { root.page = 0; } }
+            MenuItem { title: "Transcode"; shortcut: @keys(Control + "2"); activated => { root.page = 1; } }
+            MenuItem { title: "Manager"; shortcut: @keys(Control + "3"); activated => { root.page = 2; } }
+            MenuItem { title: "Settings"; shortcut: @keys(Control + "4"); activated => { root.page = 3; } }
+        }
+        Menu {
+            title: "Help";
+            MenuItem { title: "Check for Updates…"; activated => { root.check-updates(); } }
+            MenuItem { title: "ClipKit on GitHub"; activated => { root.open-url("https://github.com/palaashatri/rust-clipkit"); } }
+            MenuItem { title: "Report an Issue…"; activated => { root.open-url("https://github.com/palaashatri/rust-clipkit/issues"); } }
+        }
+    }
+
+    VerticalLayout {
+        // ───────────── Title bar: icon + menus + title + window buttons ─────────────
+        if root.custom-chrome: Rectangle {
+            height: 32px;
+            TouchArea {
+                double-clicked => { root.win-maximize(); }
+                pointer-event(e) => {
+                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                        root.win-drag();
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 10px;
+                spacing: 2px;
+                VerticalLayout {
+                    alignment: center;
+                    Image { source: @image-url("../../../assets/brand/icon-256.png"); width: 16px; height: 16px; }
+                }
+                Rectangle { width: 8px; }
+                Rectangle {
+                    width: file-title.width;
+                    file-menu := ContextMenuArea {
+                        Menu {
+                            MenuItem { title: "New Download"; activated => { root.page = 0; } }
+                            MenuSeparator {}
+                            MenuItem { title: "Quit"; activated => { root.quit(); } }
+                        }
+                    }
+                    file-title := MenuTitle { text: "File"; clicked => { file-menu.show({ x: 0px, y: parent.height }); } }
+                }
+                Rectangle {
+                    width: view-title.width;
+                    view-menu := ContextMenuArea {
+                        Menu {
+                            MenuItem { title: "Download"; activated => { root.page = 0; } }
+                            MenuItem { title: "Transcode"; activated => { root.page = 1; } }
+                            MenuItem { title: "Manager"; activated => { root.page = 2; } }
+                            MenuItem { title: "Settings"; activated => { root.page = 3; } }
+                        }
+                    }
+                    view-title := MenuTitle { text: "View"; clicked => { view-menu.show({ x: 0px, y: parent.height }); } }
+                }
+                Rectangle {
+                    width: help-title.width;
+                    help-menu := ContextMenuArea {
+                        Menu {
+                            MenuItem { title: "Check for Updates…"; activated => { root.check-updates(); } }
+                            MenuItem { title: "ClipKit on GitHub"; activated => { root.open-url("https://github.com/palaashatri/rust-clipkit"); } }
+                            MenuItem { title: "Report an Issue…"; activated => { root.open-url("https://github.com/palaashatri/rust-clipkit/issues"); } }
+                        }
+                    }
+                    help-title := MenuTitle { text: "Help"; clicked => { help-menu.show({ x: 0px, y: parent.height }); } }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                WinButton { kind: 0; clicked => { root.win-minimize(); } }
+                WinButton { kind: 1; clicked => { root.win-maximize(); } }
+                WinButton { kind: 2; clicked => { root.quit(); } }
+            }
+            // Centered title, drawn over the drag area without catching clicks.
+            Text {
+                text: "ClipKit";
+                color: Brand.dim;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // ───────────── One toolbar: tabs left, page actions right ─────────────
+        Rectangle {
+            height: 34px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 4px;
+                NavTab { text: "Download"; selected: root.page == 0; clicked => { root.page = 0; } }
+                NavTab { text: "Transcode"; selected: root.page == 1; clicked => { root.page = 1; } }
+                NavTab { text: "Manager"; selected: root.page == 2; clicked => { root.page = 2; } }
+                NavTab { text: "Settings"; selected: root.page == 3; clicked => { root.page = 3; } }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 2px;
+                        if root.page == 0: ToolButton { text: "Save To…"; clicked => { root.dl-pick-dir(); } }
+                        if root.page == 0: ToolButton { text: root.dl-advanced ? "Hide Options" : "Options"; clicked => { root.dl-advanced = !root.dl-advanced; } }
+                        if root.page == 1: ToolButton { text: "Output Folder…"; clicked => { root.tc-pick-dir(); } }
+                        if root.page == 1: ToolButton { text: root.tc-advanced ? "Hide Options" : "Options"; clicked => { root.tc-advanced = !root.tc-advanced; } }
+                        if root.page == 1: ToolButton { text: root.tc-show-command ? "Hide Command" : "Command"; clicked => { root.tc-show-command = !root.tc-show-command; } }
+                        if root.page == 2: ToolButton { text: root.yt-loading ? "Fetching…" : "Check for Versions"; enabled: !root.yt-loading; clicked => { root.yt-fetch(); } }
+                        if root.page == 3: Dim { text: root.saved-notice; }
+                        if root.page == 3: ToolButton { text: "Save"; clicked => { root.set-save(); } }
+                    }
+                }
+            }
+            Rule { y: parent.height - 1px; }
+        }
+
+        // ───────────── Download ─────────────
+        if root.page == 0: VerticalLayout {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 6px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Paste a video or playlist URL";
+                    text <=> root.url;
+                    accepted => { root.dl-start(); }
+                }
+                ComboBox {
+                    width: 150px;
+                    model: ["Video + Audio", "Audio Only", "Subtitles Only"];
+                    current-index <=> root.dl-content-type;
+                }
+                ComboBox {
+                    width: 110px;
+                    model: root.quality-names;
+                    current-index <=> root.dl-quality;
+                }
+                Button {
+                    text: "Download";
+                    primary: true;
+                    enabled: root.url != "";
+                    clicked => { root.dl-start(); }
+                }
+            }
+            if root.dl-advanced: VerticalLayout {
+                max-height: self.min-height;
+                padding: 8px;
+                padding-top: 0px;
+                spacing: 6px;
+                FormRow {
+                    label: "Container";
+                    ComboBox { model: root.container-names; current-index <=> root.dl-container; max-width: 240px; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.dl-content-type == 1: FormRow {
+                    label: "Audio format";
+                    ComboBox { model: root.audio-format-names; current-index <=> root.dl-audio-format; max-width: 240px; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                FormRow {
+                    label: "Output template";
+                    LineEdit { text <=> root.dl-template; }
+                }
+                FormRow {
+                    label: "Include";
+                    CheckBox { text: "Prefer HDR"; checked <=> root.dl-prefer-hdr; }
+                    CheckBox { text: "Embed metadata"; checked <=> root.dl-embed-metadata; }
+                    CheckBox { text: "Embed thumbnail"; checked <=> root.dl-embed-thumbnail; }
+                    CheckBox { text: "SponsorBlock"; checked <=> root.dl-sponsorblock; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                FormRow {
+                    label: "Subtitles";
+                    CheckBox { text: "Download"; checked <=> root.dl-sub-download; }
+                    CheckBox { text: "Embed in file"; checked <=> root.dl-sub-embed; }
+                    CheckBox { text: "Include auto-generated"; checked <=> root.dl-sub-auto; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                FormRow {
+                    label: "Languages";
+                    LineEdit { text <=> root.dl-sub-langs; placeholder-text: "en, fr, de"; }
+                }
+            }
+            JobList {
+                vertical-stretch: 1;
+                jobs: root.dl-jobs;
+                count: root.dl-count;
+                empty-title: "No Downloads";
+                empty-detail: "Paste a URL above and press Download.";
+                cancel(i) => { root.dl-cancel(i); }
+                open-file(i) => { root.dl-open-file(i); }
+                open-folder(i) => { root.dl-open-folder(i); }
+            }
+        }
+
+        // ───────────── Transcode ─────────────
+        if root.page == 1: VerticalLayout {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 6px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    read-only: true;
+                    placeholder-text: "Choose a file to transcode";
+                    text: root.tc-input-name;
+                }
+                Button { text: "Choose File…"; clicked => { root.tc-pick-input(); } }
+                ComboBox {
+                    width: 270px;
+                    model: root.tc-preset-names;
+                    current-index <=> root.tc-preset;
+                    selected(_) => { root.tc-preset-changed(root.tc-preset); }
+                }
+                Button {
+                    text: "Start Transcode";
+                    primary: true;
+                    enabled: root.tc-can-start;
+                    clicked => { root.tc-start(); }
+                }
+            }
+            if !root.ffmpeg-ok: Text {
+                text: "  ffmpeg not found. Download or locate it in Manager.";
+                color: Brand.danger;
+            }
+            if root.tc-advanced: VerticalLayout {
+                max-height: self.min-height;
+                padding: 8px;
+                padding-top: 0px;
+                spacing: 6px;
+                GridLayout {
+                    spacing-horizontal: 10px;
+                    spacing-vertical: 6px;
+                    Row {
+                        Text { text: "Container"; vertical-alignment: center; width: 120px; }
+                        ComboBox {
+                            model: root.tc-container-names;
+                            current-index <=> root.tc-container;
+                            selected(_) => { root.tc-container-changed(root.tc-container); }
+                        }
+                        Text { text: "Video codec"; vertical-alignment: center; width: 120px; }
+                        ComboBox {
+                            model: root.tc-vcodec-names;
+                            current-index <=> root.tc-vcodec;
+                            selected(_) => { root.tc-vcodec-changed(root.tc-vcodec); }
+                        }
+                    }
+                    Row {
+                        Text { text: "Audio codec"; vertical-alignment: center; }
+                        ComboBox {
+                            model: root.tc-acodec-names;
+                            current-index <=> root.tc-acodec;
+                            selected(_) => { root.tc-acodec-changed(root.tc-acodec); }
+                        }
+                        Text { text: "Resolution"; vertical-alignment: center; }
+                        ComboBox {
+                            model: root.tc-resolution-names;
+                            current-index <=> root.tc-resolution;
+                            selected(_) => { root.tc-resolution-changed(root.tc-resolution); }
+                        }
+                    }
+                    Row {
+                        Text { text: "Speed"; vertical-alignment: center; }
+                        ComboBox {
+                            model: root.tc-speed-names;
+                            current-index <=> root.tc-speed;
+                            selected(_) => { root.tc-speed-changed(root.tc-speed); }
+                        }
+                        Text { text: "Quality (CRF)"; vertical-alignment: center; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Slider {
+                                minimum: 0;
+                                maximum: 51;
+                                max-height: 28px;
+                                value <=> root.tc-crf;
+                                changed(v) => { root.tc-crf-changed(Math.round(v)); }
+                                horizontal-stretch: 1;
+                            }
+                            Text { text: Math.round(root.tc-crf); vertical-alignment: center; width: 24px; }
+                        }
+                    }
+                }
+                if root.tc-hdr-available: FormRow {
+                    label: "HDR";
+                    CheckBox {
+                        text: "Preserve HDR";
+                        checked <=> root.tc-hdr;
+                        toggled => { root.tc-hdr-changed(self.checked); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            if root.tc-show-command: TextEdit {
+                read-only: true;
+                height: 64px;
+                wrap: word-wrap;
+                text: root.tc-command;
+                font-size: 12px;
+            }
+            JobList {
+                vertical-stretch: 1;
+                jobs: root.tc-jobs;
+                count: root.tc-count;
+                empty-title: "No Transcodes";
+                empty-detail: "Choose a file above and press Start Transcode.";
+                cancel(i) => { root.tc-cancel(i); }
+                open-file(i) => { root.tc-open-file(i); }
+            }
+        }
+
+        // ───────────── Manager ─────────────
+        if root.page == 2: VerticalLayout {
+            vertical-stretch: 1;
+            VerticalLayout {
+                max-height: self.min-height;
+                padding: 10px;
+                spacing: 4px;
+                Text { text: "yt-dlp"; font-weight: 700; }
+                Text { text: root.yt-version; }
+                Dim { text: root.yt-path; }
+                if root.yt-reported != "": Dim { text: root.yt-reported; }
+                if root.yt-error != "": Text { text: root.yt-error; color: Brand.danger; wrap: word-wrap; }
+                if root.yt-downloading != "": HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: "Downloading " + root.yt-downloading; vertical-alignment: center; }
+                    VerticalLayout { horizontal-stretch: 1; alignment: center; Bar { value: root.yt-progress / 100; } }
+                    Button { text: "Cancel"; clicked => { root.yt-cancel(); } }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    if root.yt-system-path != "": Button { text: "Use System Engine"; clicked => { root.yt-use-system(); } }
+                    Button { text: "Open Folder"; clicked => { root.yt-open-dir(); } }
+                }
+                Rectangle { height: 6px; }
+                Rule { }
+                Rectangle { height: 6px; }
+                Text { text: "ffmpeg"; font-weight: 700; }
+                Text { text: root.ff-version; }
+                Dim { text: root.ff-path; }
+                if root.ff-error != "": Text { text: root.ff-error; color: Brand.danger; wrap: word-wrap; }
+                if root.ff-downloading: HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: "Downloading ffmpeg…"; vertical-alignment: center; }
+                    VerticalLayout { horizontal-stretch: 1; alignment: center; Bar { value: root.ff-progress / 100; } }
+                    Button { text: "Cancel"; clicked => { root.ff-cancel(); } }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    if root.ff-can-download: Button {
+                        text: root.ff-download-text;
+                        enabled: !root.ff-downloading;
+                        clicked => { root.ff-download(); }
+                    }
+                    if !root.ff-can-download: Dim { text: "Install ffmpeg with your package manager (brew, apt, …)."; }
+                    Button { text: "Open Folder"; clicked => { root.ff-open-dir(); } }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                background: Palette.control-background;
+                VerticalLayout {
+                    Rule { }
+                    Rectangle {
+                        height: 24px;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 12px;
+                            Dim { text: "yt-dlp releases"; horizontal-stretch: 1; }
+                        }
+                        Rule { y: parent.height - 1px; }
+                    }
+                    if root.releases.length == 0: EmptyState {
+                        vertical-stretch: 1;
+                        title: "No Releases Loaded";
+                        detail: root.yt-loading ? "Fetching releases from GitHub…" : "Choose Check for Versions to load available releases.";
+                    }
+                    if root.releases.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for r[i] in root.releases: Rectangle {
+                            height: 36px;
+                            background: rel-ta.has-hover ? Brand.hover : transparent;
+                            rel-ta := TouchArea { }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 12px;
+                                Text { text: r.tag; width: 160px; vertical-alignment: center; }
+                                Dim { text: r.date; width: 110px; }
+                                Dim { text: r.kind; width: 90px; }
+                                Rectangle { horizontal-stretch: 1; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    if r.state == 3: Text { text: "Active"; font-weight: 700; }
+                                    if r.state == 1: Dim { text: "Downloading…"; }
+                                    if r.state == 2: ToolButton { text: "Activate"; clicked => { root.yt-activate(i); } }
+                                    if r.state == 0: ToolButton { text: "Download & Activate"; clicked => { root.yt-download(i); } }
+                                }
+                            }
+                            Rule { y: parent.height - 1px; }
+                        }
+                    }
+                    Rule { }
+                }
+            }
+        }
+
+        // ───────────── Settings ─────────────
+        if root.page == 3: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Appearance"; font-weight: 700; }
+                FormRow {
+                    label: "Theme";
+                    ComboBox {
+                        model: ["Light", "Dark", "System"];
+                        current-index <=> root.set-theme;
+                        selected(_) => { root.set-theme-changed(root.set-theme); }
+                        max-width: 200px;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Rectangle { height: 4px; }
+                Rule { }
+                Rectangle { height: 4px; }
+                Text { text: "Paths"; font-weight: 700; }
+                FormRow {
+                    label: "ffmpeg path";
+                    LineEdit { text <=> root.set-ffmpeg-path; placeholder-text: "Detected automatically"; }
+                    Button { text: "Browse…"; clicked => { root.set-browse-ffmpeg(); } }
+                }
+                FormRow {
+                    label: "Download folder";
+                    LineEdit { text <=> root.set-download-dir; }
+                    Button { text: "Browse…"; clicked => { root.set-browse-dir(); } }
+                }
+                FormRow {
+                    label: "Config";
+                    Button { text: "Open Config Folder"; clicked => { root.set-open-config(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Rectangle { height: 4px; }
+                Rule { }
+                Rectangle { height: 4px; }
+                Text { text: "Performance"; font-weight: 700; }
+                FormRow {
+                    label: "Downloads";
+                    SpinBox { minimum: 1; maximum: 20; value <=> root.set-max-downloads; width: 140px; }
+                    Dim { text: "at once"; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                FormRow {
+                    label: "Transcodes";
+                    SpinBox { minimum: 1; maximum: 8; value <=> root.set-max-transcodes; width: 140px; }
+                    Dim { text: "at once"; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                FormRow {
+                    label: "Hardware";
+                    CheckBox { text: "Use GPU acceleration (VideoToolbox, NVENC, …)"; checked <=> root.set-gpu; }
+                }
+                Rectangle { height: 4px; }
+                Rule { }
+                Rectangle { height: 4px; }
+                Text { text: "About"; font-weight: 700; }
+                Text { text: "ClipKit " + root.app-version + " · MIT License"; }
+                Dim { text: "A native media toolkit for downloads and FFmpeg transcoding."; }
+                TextEdit { read-only: true; text: root.license-text; height: 110px; font-size: 12px; }
+            }
+        }
+
+        // ───────────── Status bar ─────────────
+        Rectangle {
+            height: 24px;
+            Rule { }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 16px;
+                Dim { text: root.status; horizontal-stretch: 1; }
+                if root.update-text != "": TouchArea {
+                    width: update-label.preferred-width;
+                    mouse-cursor: pointer;
+                    clicked => { root.open-update(); }
+                    update-label := Text {
+                        text: root.update-text;
+                        color: Brand.accent;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+                Dim { text: root.page == 0 ? root.dl-dir : root.page == 1 ? (root.tc-output-dir == "" ? "Output: next to input" : root.tc-output-dir) : "v" + root.app-version; }
+            }
+        }
+    }
+    if root.custom-chrome: Rectangle { border-width: 1px; border-color: Brand.line; }
+}
