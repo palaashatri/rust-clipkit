@@ -1,5 +1,5 @@
 import {
-    Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView,
+    AboutSlint, Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView,
     Slider, SpinBox, TextEdit
 } from "std-widgets.slint";
 
@@ -858,6 +858,7 @@ export component MainWindow inherits Window {
                 Text { text: "ClipKit " + root.app-version + " · MIT License"; }
                 Dim { text: "A native media toolkit for downloads and FFmpeg transcoding."; }
                 TextEdit { read-only: true; text: root.license-text; height: 110px; font-size: 12px; }
+                AboutSlint { }
             }
         }
 
