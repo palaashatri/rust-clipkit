@@ -245,6 +245,7 @@ component JobList inherits Rectangle {
 export component MainWindow inherits Window {
     title: "ClipKit";
     no-frame: root.custom-chrome;
+    resize-border-width: root.custom-chrome ? 5px : 0px;
     default-font-size: 13px;
     icon: @image-url("../../../assets/brand/icon-256.png");
     preferred-width: 1100px;
@@ -400,6 +401,17 @@ export component MainWindow inherits Window {
         }
     }
 
+    // The drawn menus carry no accelerators; macOS gets them from the native MenuBar.
+    forward-focus: keys;
+    keys := FocusScope {
+    capture-key-pressed(e) => {
+        if !root.custom-chrome || !e.modifiers.control { return reject; }
+        if e.text == "n" || e.text == "1" { root.page = 0; return accept; }
+        if e.text == "2" { root.page = 1; return accept; }
+        if e.text == "3" { root.page = 2; return accept; }
+        if e.text == "4" { root.page = 3; return accept; }
+        reject
+    }
     VerticalLayout {
         // ───────────── Title bar: icon + menus + title + window buttons ─────────────
         if root.custom-chrome: Rectangle {
@@ -885,6 +897,7 @@ export component MainWindow inherits Window {
                 Dim { text: root.page == 0 ? root.dl-dir : root.page == 1 ? (root.tc-output-dir == "" ? "Output: next to input" : root.tc-output-dir) : "v" + root.app-version; }
             }
         }
+    }
     }
     if root.custom-chrome: Rectangle { border-width: 1px; border-color: Brand.line; }
 }
